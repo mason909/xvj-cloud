@@ -1,13 +1,22 @@
 # XVJ 系统架构文档
 
-> 最后更新：2026-11-25
-> 代码规模：前端 `public/index.html` **7744 行** · 后端 `server.js` **4883 行** · APK `MainActivity.kt` **4266 行**
-> （另：`ShareCanvasView.kt` 511 行、`serial/WallPanelLink.kt` 272 行、`serial/WallPanelFrames.kt` 147 行、`serial/WallPanelParser.kt` 156 行）
+> 最后更新：2026-11-28
 >
-> **本文是导览，不是契约。** 三端源码头部注释才是权威口径：
+> **本文是导览，不是契约。** 代码行数随功能快速变化，本文不再维护易过时的行数快照。三端源码头部注释才是权威口径：
 > `server.js` L1–154（表结构 / MQTT 主题 / 场景与 WinConfig 字段 / 同步触发口径）、
 > `index.html` 的 `【F-XX】` 代码索引、`MainActivity.kt` 的 `【A-XX】` 代码索引。
 > 两者冲突时以代码为准，并顺手把本文改对。
+
+## 快速导航
+
+- PAD 签权与命令：§6.5
+- API 路由：§4.2；MQTT 主题：§4.3
+- 素材同步与 rev 对账：§4.4
+- 数据库表：§4.6
+- APK 播放、窗口、显示与特效：§五
+- 数据模型：§六
+- 已知缺口：§七
+- 关键不变量与事故教训：§八
 
 ---
 
@@ -18,7 +27,7 @@
 | | 前端 (Web) | 后端 (Node.js) | APK (Android) |
 |---|---|---|---|
 | 文件 | `public/index.html` | `server.js` | `MainActivity.kt` + `ShareCanvasView.kt` + `serial/` |
-| 规模 | 5365 行，单文件 SPA | 4014 行 | 4266 行 + 511 行 |
+| 规模 | 单文件 SPA | 单文件服务 | 主 Activity + 播放/合成/串口模块 |
 | 技术 | 原生 JS + HTML + CSS，无框架无构建 | Express + mysql2 + mqtt | Kotlin + media3 ExoPlayer + Paho + GLES20（同格共享解码那层） |
 | 职责 | 素材/客户/房间配置、窗口编辑、运维控制台 | 唯一真相源：落库、校验、下发、审计 | 瘦执行器：下素材、渲染窗口、上报状态 |
 | 通信 | 只走 HTTP `/api/*`，**不直连 MQTT** | HTTP + MQTT broker | MQTT + HTTP GET（素材/清单/APK） |
@@ -106,7 +115,9 @@ DB 里存**未加前缀**的两位编号 `"01"`；凡经 `buildPrefixedScenes` �
 每行三个独立输入框：**点歌机码**、**墙板码**与**自定义码**（同一格允许三路码各一个，谁按到都切到这一格）。
 点进某一列、按一下对应的键，这一帧的指纹就落进那一格并自动保存；留空 = 那一列不响应。
 原来那套「帧 → 编号 → 格子」的两跳映射只认得视翰 QB 一族，跨厂家就得再加一层；
-现在的口径是**只认字节**：帧长帧头随厂家变，字节不会。DMX512 尚未实现。
+现在的口径是**只认字节**：帧长帧头随厂家变，字节不会。
+DMX512 走另一套通道语义：通道 1 按值切格，通道 2~7 为电平型特效；设备端已实现，
+通道表见 `xvj-apk/docs/dmx-fx-channels.md`。
 
 ### 2.4 输出基准（`config.output`，任务 #177）
 
@@ -311,7 +322,7 @@ GET / OPTIONS / HEAD 开放（设备端只做 GET）。前端由【F-00】负责
 | 客户 | `GET/POST /api/stores` · `PUT/DELETE /api/stores/:name` |
 | 房间 | `GET/POST /api/rooms` · `GET/PUT/DELETE /api/rooms/:id` · `PUT /api/rooms/:id/windows` |
 | 房间素材 | `GET /api/room-materials-v2/:roomId`（设备清单出口） · `POST /api/rooms/:id/sync` · `DELETE /api/rooms/:roomId/materials/:materialId` |
-| PAD 签权 | `POST /api/pad/bind` · `POST /api/pad/heartbeat`（**免管理凭据，凭配对码/token**，注册在写接口闸门前） · `GET /api/rooms/:id/pad` · `POST /api/rooms/:id/pad/pair` · `DELETE /api/rooms/:id/pad` |
+| PAD 签权/命令 | `POST /api/pad/bind` · `POST /api/pad/heartbeat` · `POST /api/pad/command`（**免管理凭据，凭配对码/token**，注册在写接口闸门前） · `GET /api/rooms/:id/pad` · `POST /api/rooms/:id/pad/pair` · `DELETE /api/rooms/:id/pad` |
 | 试播 | `POST /api/rooms/:id/preview` · `POST /api/rooms/:id/preview/stop` |
 | 设备 | `GET /api/devices` · `DELETE /api/devices/:id` · `POST /api/devices/:id/block` · `POST /api/devices/:id/command` · `POST /api/devices/:id/authorize` · `POST /api/devices/:id/deauthorize` · `POST /api/devices/:id/bind-room` · `GET /api/unregistered` |
 | 版本/OTA | `GET /api/versions` · `GET /api/version/latest` · `POST /api/versions/upload` · `DELETE /api/versions/:id` · `POST /api/device/version` · `GET /api/device/versions` · `POST /api/devices/:id/push-update` · `POST /api/versions/:id/push-to-all` |
@@ -403,6 +414,7 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 | `device_logs` | 设备日志（MQTT log 主题上报，按设备分区留 2000 条） |
 | `apk_versions` | OTA 包（含 `md5`） |
 | `device_versions` | 每台设备实际版本（心跳 upsert） |
+| `room_pads` | PAD 绑定与报到（一房一 PAD、token 哈希、心跳在线状态），见 §6.5 |
 
 > `device_versions` / `device_logs` 写入前都要过 `resolveDeviceId()`：设备自报 id 可能是指纹而非规范 `devices.id`
 > （每次装机都会漂一次），不归一就会写出旁表孤儿行，版本页/日志页按规范 id 查永远查不到。
@@ -625,10 +637,10 @@ doRoomMaterialSync：拆成「计划 + 执行」两段
   现在等于默认，写库/下发时丢掉。非 1~3 的 `hdmi_mode` 或"选了模式没开 `hdmi`"写库前 400。
   `GONE` 让 TextureView 销毁 SurfaceTexture → 既有 `onSurfaceTextureDestroyed` 停采集，
   重新显示时既有 `onSurfaceTextureAvailable` 重接 —— **没有新增采集侧记账**。走原地路径，不触发全量重建。
-- **DMX512 控制开关（`dmx`，2026-11-18，默认关）**：决定这一格是否接受 DMX512 控制（中控把 XVJ 当效果灯时，
-  通道表只对这一格生效）。前端与 `hdmi` 同一套：按文件夹一行一控、同时写 A/B 两幕、默认关、非布尔值 400。
-  设备端 `PlaySettings.dmx` 只解析保存 —— **DMX512 接收链路（副板通道表 → 动作）尚未实现**，
-  等那一层落地后再按这个闸门放行；现在改它只影响 rev 与设置形状，不改变任何画面行为。
+- **DMX512 控制开关（`dmx`，2026-11-18，默认关）**：决定这一格是否接受 **DMX 通道 1 切格**。
+  通道 2~7 是电平型特效，作用于该机所有素材窗，不受此开关限制（见 `xvj-apk/docs/dmx-fx-channels.md`）。
+  前端与 `hdmi` 同一套：按文件夹一行一控、同时写 A/B 两幕、默认关、非布尔值 400。
+  设备端已按 `PlaySettings.dmx` 放行或拦截通道 1；断信 3s 只释放特效，格子保持最后现场。
 
 ### 5.7 同格严格同步与整组试播（A-07 / A-13）
 
@@ -887,7 +899,9 @@ PAD --POST /api/pad/heartbeat (Bearer token)--> {room, device}，同时刷新 la
 - 已绑定房间再点配对 → 409；同一 `pad_key` 绑别房 → 409，提示先解绑。
 - 删房间级联删 `room_pads` 与未用配对码。token 不随 GET 出服务端（`padPublicView` 只挑公开字段）。
 
-**接入状态**：PAD 端（`xvj-pad` 0.1.x）已实现配对界面与 15s 报到——本地有 token 即进控制台，心跳失败只打灰「云端」标记，只有 401 `PAD_REVOKED` / 409 `PAD_ROOM_GONE` 才清凭据退回配对（离线口径见 `xvj-pad/docs/pad-binding.md`）。执行链仍是 PAD 本地演算；盒子侧 PAD 登记与局域网命令通道待做。
+**接入状态（2026-11-28）**：PAD 端已实现配对界面、15s 报到与 `CloudLink` 动作链；本地有 token 即进控制台，心跳失败只打灰「云端」标记，只有 401 `PAD_REVOKED` / 409 `PAD_ROOM_GONE` 才清凭据退回配对。执行链为 `POST /api/pad/command → MQTT → 设备 ack`，不再是本地演算。盒子侧 PAD 名单登记与局域网直连仍待做。
+
+**部署边界**：PAD `COLOR` 0..6 整数校验已本地提交 `cd546f0`，**尚未部署**；线上服务此时仍会拒绝 COLOR。PAD 最新 CI #13（`2fb46ea`）与盒子端 CI #376（`3c076fa`）均已成功，但未装机。
 
 ---
 
