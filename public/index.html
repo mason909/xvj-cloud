@@ -1927,15 +1927,42 @@ async function dr(e, id) {
     await lr();
 }
 
+// 同一房间的配置写入共用一条队列：窗口保存、编辑器浮层和 LOGO 网格都不能交叠，
+// 否则服务端的“读整份 config → 改一部分 → 写回”会互相覆盖并触发版本冲突。
+var _winSaveTail = Promise.resolve();
+var _winSaveLastAt = 0;
+var _winSaveGapMs = 350;
+function _queueWinSave(run) {
+    var task = _winSaveTail.then(async function () {
+        var wait = _winSaveLastAt + _winSaveGapMs - Date.now();
+        if (wait > 0) await new Promise(function (resolve) { setTimeout(resolve, wait); });
+        try { return await run(); }
+        finally { _winSaveLastAt = Date.now(); }
+    });
+    _winSaveTail = task.then(function () {}, function () {});
+    return task;
+}
+function _applyRoomRev(roomId, rev) {
+    if (!rev) return;
+    var room = s.rooms.find(function (r) { return r.id === roomId; });
+    if (room) room.config_rev = rev;
+    if (s.rf === roomId) s._winBaseRev = rev;
+}
+
 // 编辑器浮层（config.window_names + config.window_testcard）：窗口配置开着时，包厢屏每扇窗正中常亮名字、
 // 并盖上测试图卡（窗框看得清）；关掉编辑器后两个都撤，继续播原素材。
 // 只改这两个键就整份 PUT 是安全的：服务端 prepareRoomConfig 对没带的 scenes/映射/窗口一律继承库里的值，
 // 所以不用"先读后写"，也不会把别人刚改的窗口抹掉。
 function _putWindowOverlays(roomId, on) {
-    return apiCall('/api/rooms/' + encodeURIComponent(roomId), {
-        method: 'PUT',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ config: JSON.stringify({ window_names: on, window_testcard: on }) })
+    return _queueWinSave(function () {
+        return apiCall('/api/rooms/' + encodeURIComponent(roomId), {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ config: JSON.stringify({ window_names: on, window_testcard: on }) })
+        }).then(function (saved) {
+            _applyRoomRev(roomId, saved && saved.config_rev);
+            return saved;
+        });
     });
 }
 // 设备端/云端当前以为开着浮层的房间（只在写成功后更新）与串行闸：连点开关、切房间都从 rmDevice 进来，
@@ -1970,10 +1997,15 @@ function _syncWindowOverlays() {
  * 意图 = LOGO 页开着且选了房间；只在意图变化时 PUT，失败下次重绘补。
  */
 function _putLogoGrid(roomId, on) {
-    return apiCall('/api/rooms/' + encodeURIComponent(roomId), {
-        method: 'PUT',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ config: JSON.stringify({ logo_grid: on }) })
+    return _queueWinSave(function () {
+        return apiCall('/api/rooms/' + encodeURIComponent(roomId), {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ config: JSON.stringify({ logo_grid: on }) })
+        }).then(function (saved) {
+            _applyRoomRev(roomId, saved && saved.config_rev);
+            return saved;
+        });
     });
 }
 var _logoGridActual = '';
@@ -6675,12 +6707,6 @@ function setWinRatio(ratioStr) {
  * 两条请求交叠就是后落的把先落的抹掉，而且两边都报 200。防抖只合并了连续改动，
  * 交叠仍来自 flushAutoSync（切幕/切房间/进墙板表）撞上还在飞的上一条，或手动的「保存并推送」压上来。
  */
-var _winSaveTail = Promise.resolve();
-
-/**
- * 入队即定格这一次要写的那一份：排队期间用户可能已经切了房间/幕，落库的必须是他按下改动时的画面
- * （flushAutoSync 的"此刻 s.rf 还是被编辑的那一间"这条前提，靠这里才在异步队列下继续成立）。
- */
 function saveWindows(silent, op) {
     if (!s.rf) return Promise.resolve();
     var rid = s.rf, scene = s._curScene || 'A', key = _winCacheKey();
@@ -6693,8 +6719,7 @@ function saveWindows(silent, op) {
     var payload = { windows: wins, sceneId: scene,
                     master: JSON.parse(JSON.stringify((op && op.afterMaster) || cfg.scenes[scene].master || { brightness: 1 })) };
     if (silent) payload.live = true;
-    if (s._winBaseRev) payload.baseRev = s._winBaseRev;
-    var snap = { rid: rid, key: key, scene: scene, wins: wins, body: JSON.stringify(payload),
+    var snap = { rid: rid, key: key, scene: scene, wins: wins, payload: payload,
                  before: op && op.before ? JSON.parse(JSON.stringify(op.before)) : null,
                  after: op && op.after ? JSON.parse(JSON.stringify(op.after)) : null,
                  beforeMaster: op && op.beforeMaster ? JSON.parse(JSON.stringify(op.beforeMaster)) : null,
@@ -6702,9 +6727,7 @@ function saveWindows(silent, op) {
                  label: (op && op.label) || '保存', silent: !!silent };
     s._winSaveState = 'saving'; s._winSaveError = '';
     _renderWinSaveState();
-    var run = _winSaveTail.then(function () { return _saveWindows(snap); });
-    _winSaveTail = run.then(function () {}, function () {});
-    return run;
+    return _queueWinSave(function () { return _saveWindows(snap); });
 }
 
 function _restoreWinOp(snap) {
@@ -6732,7 +6755,10 @@ async function _saveWindows(snap) {
     var conflict = false;
     if (btn && !snap.silent) { btn.classList.add('saving'); btn.textContent = '保存中...'; }
     try {
-        var res = await fetch('/api/rooms/' + encodeURIComponent(snap.rid) + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: snap.body });
+        var room = s.rooms.find(function(r) { return r.id === snap.rid; });
+        var baseRev = (room && room.config_rev) || (s.rf === snap.rid ? s._winBaseRev : '');
+        if (baseRev) snap.payload.baseRev = baseRev; else delete snap.payload.baseRev;
+        var res = await fetch('/api/rooms/' + encodeURIComponent(snap.rid) + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(snap.payload) });
         var json = await res.json();
         if (res.status === 409) conflict = true;
         if (!json.success || !res.ok) throw new Error(json.error || ('HTTP ' + res.status));
@@ -6750,7 +6776,6 @@ async function _saveWindows(snap) {
         s._winSaveState = 'saved'; s._winSaveError = '';
         if (current) _renderWinSaveState();
         if (json.config_rev) {
-            var room = s.rooms.find(function(r) { return r.id === snap.rid; });
             if (room) room.config_rev = json.config_rev;
             if (current) s._winBaseRev = json.config_rev;
             if (typeof _winChannel !== 'undefined' && _winChannel) _winChannel.postMessage({ roomId: snap.rid });

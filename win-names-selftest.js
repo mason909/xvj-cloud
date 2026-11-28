@@ -13,7 +13,7 @@ function grab(name) {
   if (j < 0) throw new Error('未找到 ' + name + ' 结尾');
   return src.slice(i, j + 2);
 }
-const names = ['_putWindowOverlays', '_syncWindowOverlays'];
+const names = ['_queueWinSave', '_applyRoomRev', '_putWindowOverlays', '_syncWindowOverlays'];
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -26,18 +26,18 @@ const tick = () => new Promise(r => setTimeout(r, 0));
 /** 沙箱：假 apiCall 记录每次 PUT，何时成功由测试说了算 */
 function mkEnv() {
   const h = { sent: [] };
-  const s = { rf: 'room_1', _windowEditorActive: false };
+  const s = { rf: 'room_1', _windowEditorActive: false, rooms: [{ id: 'room_1' }, { id: 'room_2' }], _winBaseRev: 'old_rev' };
   const apiCall = function (url, opts) {
     const body = JSON.parse(opts.body);
     const rec = { url, cfg: JSON.parse(body.config) };
     h.sent.push(rec);
     return new Promise(function (res, rej) {
       rec.resolve = function (ok, err) {
-        ok ? res({ success: true }) : rej(new Error(err || 'HTTP 500'));
+        ok ? res({ success: true, config_rev: 'rev_' + h.sent.length }) : rej(new Error(err || 'HTTP 500'));
       };
     });
   };
-  const code = 'var _winOverlayActual = \'\';\nvar _winOverlayBusy = false;\n' + names.map(grab).join('\n');
+  const code = 'var _winOverlayActual = \'\';\nvar _winOverlayBusy = false;\nvar _winSaveTail = Promise.resolve();\nvar _winSaveLastAt = 0;\nvar _winSaveGapMs = 0;\n' + names.map(grab).join('\n');
   const box = {};
   new Function('s', 'apiCall', 'box', code + '\nObject.assign(box,{s:s,sync:_syncWindowOverlays,'
     + 'actual:function(){return _winOverlayActual;},busy:function(){return _winOverlayBusy;}});')(s, apiCall, box);
@@ -60,6 +60,7 @@ function mkEnv() {
       [1, '/api/rooms/room_1', { window_names: true, window_testcard: true }]);
     E.sent[0].resolve(true);
     await tick();
+    eq('浮层写成功回写当前编辑版本号', E.s._winBaseRev, 'rev_1');
     E.sync(); E.sync();
     eq('重复重绘不重复发（rmDevice 很勤，一步一脚印就成灾）', E.sent.length, 1);
     E.s._windowEditorActive = false;
@@ -83,10 +84,13 @@ function mkEnv() {
     E.s.rf = 'room_2';
     E.sync();
     await tick();
-    eq('旧间关、新间开（两条都发，各归各房）',
+    eq('切房间先关旧间，新间开指令排队等待', E.sent.slice(1).map(r => [r.url, r.cfg.window_names, r.cfg.window_testcard]),
+      [['/api/rooms/room_1', false, false]]);
+    E.sent[1].resolve(true);
+    await tick();
+    eq('旧间落库后再开新间（两条都发，各归各房）',
       E.sent.slice(1).map(r => [r.url, r.cfg.window_names, r.cfg.window_testcard]),
       [['/api/rooms/room_1', false, false], ['/api/rooms/room_2', true, true]]);
-    E.sent[1].resolve(true);
     E.sent[2].resolve(true);
     await tick();
     eq('新房间成为"以为开着"的那间', E.actual(), 'room_2');

@@ -14,9 +14,9 @@ function grab(name) {
   if (j < 0) throw new Error('未找到 ' + name + ' 结尾');
   return src.slice(start, j + 2);
 }
-const names = ['_winCacheKey', '_setWinCache', '_getWinCache', '_restoreWinOp', 'flushAutoSync', 'saveWindows', '_saveWindows'];
+const names = ['_winCacheKey', '_setWinCache', '_getWinCache', '_restoreWinOp', 'flushAutoSync', '_queueWinSave', '_applyRoomRev', '_putWindowOverlays', '_putLogoGrid', 'saveWindows', '_saveWindows'];
 // 队列的两个模块级状态自己造（_winSaveTail 是尾巴，_autoSyncTimer 用来模拟"防抖里还压着一次编辑"）
-const code = 'var _autoSyncTimer = null;\nvar _winSaveTail = Promise.resolve();\n' + names.map(grab).join('\n');
+const code = 'var _autoSyncTimer = null;\nvar _winSaveTail = Promise.resolve();\nvar _winSaveLastAt = 0;\nvar _winSaveGapMs = 0;\n' + names.map(grab).join('\n');
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -42,7 +42,7 @@ function mkEnv() {
     _winCache: null, _winKey: null, _selWin: null, _winBaseRev: 'room_1_rev'
   };
   const fetch = function (url, init) {
-    const rec = { url, body: JSON.parse(init.body), live: init.body.includes('"live":true') };
+    const rec = { url, body: JSON.parse(init.body), live: init.body.includes('"live":true'), at: Date.now() };
     h.sent.push(rec);
     return new Promise(function (res) {
       // 何时"服务端回话"由测试决定 —— 要的就是能把第一条按住、看第二条会不会抢跑
@@ -56,10 +56,16 @@ function mkEnv() {
   const apiGet = function () {
     return Promise.resolve({ config: cfgOf([{ id: 'fresh', name: '最新' }]), config_rev: 'fresh_rev' });
   };
-  new Function('h', 's', 'document', 'fetch', 'alert', 'clearTimeout', 'renderWinEditorFull', '_renderWinSaveState', 'apiGet', '_winClearHistory',
+  const apiCall = function (url, init) {
+    h.configPuts.push({ url, body: JSON.parse(init.body) });
+    return Promise.resolve({ success: true, config_rev: 'config_put_rev_' + h.configPuts.length });
+  };
+  new Function('h', 's', 'document', 'fetch', 'alert', 'clearTimeout', 'renderWinEditorFull', '_renderWinSaveState', 'apiGet', 'apiCall', '_winClearHistory',
     code + '\nObject.assign(h,{s:s,saveWindows:saveWindows,_saveWindows:_saveWindows,flushAutoSync:flushAutoSync,'
-      + 'setTimer:function(v){_autoSyncTimer=v;},tail:function(){return _winSaveTail;}});'
-  )(h, s, { getElementById: () => null }, fetch, msg => h.alerts.push(String(msg)), () => { h.cleared++; }, () => {}, () => {}, apiGet, () => { h.historyCleared = (h.historyCleared || 0) + 1; });
+      + 'putOverlays:_putWindowOverlays,putLogoGrid:_putLogoGrid,'
+      + 'setTimer:function(v){_autoSyncTimer=v;},setGap:function(v){_winSaveGapMs=v;},tail:function(){return _winSaveTail;}});'
+  )(h, s, { getElementById: () => null }, fetch, msg => h.alerts.push(String(msg)), () => { h.cleared++; }, () => {}, () => {}, apiGet, apiCall, () => { h.historyCleared = (h.historyCleared || 0) + 1; });
+  h.configPuts = [];
   h.cfgOf = cfgOf;
   h.cfgStr = cfgStr;
   return h;
@@ -81,6 +87,38 @@ function mkEnv() {
     eq('两条都打在同一个房间', [E.sent[0].url, E.sent[1].url], ['/api/rooms/room_1/windows', '/api/rooms/room_1/windows']);
     E.sent[1].resolve(true);
     await Promise.all([a, b]);
+  }
+
+  console.log('排队保存递进版本号:');
+  {
+    const E = mkEnv(), s = E.s;
+    const a = E.saveWindows(false);
+    s._winCache[0].name = '第二次';
+    const b = E.saveWindows(false);
+    await tick();
+    E.sent[0].resolve(true, null, 200, { config_rev: 'room_1_rev_2' });
+    await a;
+    await tick();
+    eq('第二条请求使用第一条回包的新版本号', E.sent[1].body.baseRev, 'room_1_rev_2');
+    eq('内存基线同步到新版本号', s._winBaseRev, 'room_1_rev_2');
+    E.sent[1].resolve(true, null, 200, { config_rev: 'room_1_rev_3' });
+    await b;
+    eq('第二条回包继续递进版本号', s._winBaseRev, 'room_1_rev_3');
+  }
+
+  console.log('保存最小间隔:');
+  {
+    const E = mkEnv();
+    E.setGap(40);
+    const a = E.saveWindows(true);
+    const b = E.saveWindows(true);
+    await tick();
+    E.sent[0].resolve(true);
+    await a;
+    await new Promise(r => setTimeout(r, 50));
+    eq('第二条不会紧贴第一条发出', E.sent[1].at - E.sent[0].at >= 35, true);
+    E.sent[1].resolve(true);
+    await b;
   }
 
   console.log('失败不卡队列:');
@@ -155,6 +193,22 @@ function mkEnv() {
     E.sent[0].resolve(true);
     await p2;
     eq('定时器已清 → 不会再自己冒出来', E.sent.length, 1);
+  }
+
+  console.log('浮层与 LOGO 网格回写版本号:');
+  {
+    const E = mkEnv(), s = E.s;
+    await E.putOverlays('room_1', true);
+    eq('浮层 PUT 后更新房间版本号', s.rooms[0].config_rev, 'config_put_rev_1');
+    eq('浮层 PUT 后更新当前编辑基线', s._winBaseRev, 'config_put_rev_1');
+    const p = E.saveWindows(false);
+    await tick();
+    eq('随后窗口保存使用浮层 PUT 的新版本号', E.sent[0].body.baseRev, 'config_put_rev_1');
+    E.sent[0].resolve(true);
+    await p;
+    await E.putLogoGrid('room_1', true);
+    eq('LOGO 网格 PUT 同样更新当前编辑基线', s._winBaseRev, 'config_put_rev_2');
+    eq('两类辅助配置都经过同一个写入队列', E.configPuts.map(x => x.url), ['/api/rooms/room_1', '/api/rooms/room_1']);
   }
 
   console.log('没选房间:');
