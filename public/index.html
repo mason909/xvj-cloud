@@ -1258,13 +1258,14 @@ function sp(p, force) {
 
 // 设备状态轻量轮询：只更新 s.ds 并重绘设备区，不触碰客户/房间 tab
 async function pd() {
+    var seq = (s._pdSeq || 0) + 1;
+    s._pdSeq = seq;
     try {
-        var r = await fetch('/api/devices');
-        var list = await r.json();
-        if (!Array.isArray(list)) return;
+        var list = asList(await apiGet('/api/devices'));
+        if (seq !== s._pdSeq || s.p !== 'devices') return;
         s.ds = list;
-        // 窗口编辑器/墙板表/播放设置表打开时只静默更新数据，不重绘（避免打断正在进行的编辑）
-        if (s.rf && !s._windowEditorActive && !s._wpMode && !s._psMode) rmDevice();
+        // 编辑态只静默更新数据，不重绘（避免打断正在进行的编辑）
+        if (s.rf && !s._windowEditorActive && !s._wpMode && !s._psMode && !s._cropMode && !s._logoMode && !s._padMode) rmDevice();
     } catch (e) {}
 }
 
@@ -1809,21 +1810,29 @@ async function dpm(e, id) {
 
 
 // 【F-04】 未注册设备 // async function lu()
+function _unregSignature(list) {
+    return list.map(function(x) { return [x.id, x.status, x.online_time, x.first_seen, x.model].join(':'); }).join(',');
+}
+
 async function lu() {
+    var seq = (s._unregSeq || 0) + 1;
+    s._unregSeq = seq;
     var g = document.getElementById('ur');
     var ds;
     try {
         ds = asList(await apiGet('/api/unregistered'));
     } catch (e) {
-        if (g) g.innerHTML = '<div class="empty">读取失败: ' + esc(e.message) + '</div>';
+        if (seq === s._unregSeq && s.p === 'unregistered' && g) g.innerHTML = '<div class="empty">读取失败: ' + esc(e.message) + '</div>';
         return;
     }
+    if (seq !== s._unregSeq || s.p !== 'unregistered') return;
     await loadStores();
+    if (seq !== s._unregSeq || s.p !== 'unregistered') return;
     if (!s.stores.length) s.stores = ['默认店'];
     var storeOptions = s.stores.map(function(st) { return '<option value="' + escA(st) + '">' + esc(st) + '</option>'; }).join('');
     s._unregCache = ds;
     // 记录签名供轮询判断变化，状态没变就不重绘
-    s._unregSig = ds.map(function(x) { return x.id + ':' + x.status; }).join(',');
+    s._unregSig = _unregSignature(ds);
     if (ds.length === 0) {
         g.innerHTML = '<div class="empty">暂无未注册设备</div>';
         return;
@@ -1840,36 +1849,40 @@ async function lu() {
         var fpShort = fp.length > 12 ? fp.substring(0, 12) + '…' : (fp || '-');
         h += '<div class="device-card"><div class="device-header"><span class="device-id" title="' + escA(d.id) + '">' + esc(String(d.id).substring(0, 16)) + '</span>' + st + '</div>';
         h += '<div class="device-info"><b>型号:</b> ' + esc(d.model || '-') + '　<b>指纹:</b> <span title="' + escA(fp) + '">' + esc(fpShort) + '</span></div>';
-        h += '<div class="device-info"><b>首次:</b> ' + ft + '　<b>最后在线:</b> ' + timeAgo(d.online_time) + '</div>';
+        h += '<div class="device-info"><b>首次:</b> ' + ft + '　<b>最后在线:</b> ' + esc(timeAgo(d.online_time)) + '</div>';
         h += '<div class="device-actions"><select id="store_' + escA(d.id) + '" class="device-select">' + storeOptions + '</select>';
         h += '<button class="btn btn-primary" onclick="ar(\'' + escJsA(d.id) + '\')">授权</button>';
-        h += '<button class="btn btn-secondary" onclick="blockDevice(\'' + escJsA(d.id) + '\')" title="加入屏蔽名单：不再出现在列表，重新注册也会被拒绝">忽略</button>';
-        h += '<button class="btn btn-secondary" style="color:#e94560" onclick="delDevice(\'' + escJsA(d.id) + '\')" title="删除记录并清理日志；若设备仍在线会重新注册出现">删除</button></div></div>';
+        h += '<button class="btn btn-secondary" onclick="blockDevice(\'' + escJsA(d.id) + '\',this)" title="加入屏蔽名单：不再出现在列表，重新注册也会被拒绝">忽略</button>';
+        h += '<button class="btn btn-secondary" style="color:#e94560" onclick="delDevice(\'' + escJsA(d.id) + '\',this)" title="删除记录并清理日志；若设备仍在线会重新注册出现">删除</button></div></div>';
     }
     h += '</div>';
     g.innerHTML = h;
 }
 
 // 屏蔽（忽略）设备：保留记录作黑名单，register/status 上线不再复活
-function blockDevice(id) {
+async function blockDevice(id, btn) {
     if (!confirm('忽略该设备？\n将不再出现在未注册列表，且设备重新注册会被拒绝。')) return;
-    fetch('/api/devices/' + id + '/block', { method: 'POST' })
-    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, d: d }; }); })
-    .then(function(ret) {
-        if (!ret.ok) { alert(ret.d.error || '操作失败'); return; }
-        lu();
-    }).catch(function(err) { alert('操作失败: ' + err.message); });
+    if (btn) btn.disabled = true;
+    try {
+        await apiPost('/api/devices/' + encodeURIComponent(id) + '/block');
+        await lu();
+    } catch (err) {
+        if (btn) btn.disabled = false;
+        alert('操作失败: ' + err.message);
+    }
 }
 
 // 删除设备记录：级联清理版本/日志；设备仍在线会重新注册，永久屏蔽用「忽略」
-function delDevice(id) {
+async function delDevice(id, btn) {
     if (!confirm('删除该设备记录？\n若设备仍在线，重新注册会再次出现；要永久屏蔽请用「忽略」。')) return;
-    fetch('/api/devices/' + id, { method: 'DELETE' })
-    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, d: d }; }); })
-    .then(function(ret) {
-        if (!ret.ok) { alert(ret.d.error || '删除失败'); return; }
-        lu();
-    }).catch(function(err) { alert('删除失败: ' + err.message); });
+    if (btn) btn.disabled = true;
+    try {
+        await apiCall('/api/devices/' + encodeURIComponent(id), { method: 'DELETE' });
+        await lu();
+    } catch (err) {
+        if (btn) btn.disabled = false;
+        alert('删除失败: ' + err.message);
+    }
 }
 
 // 相对时间显示
@@ -1888,24 +1901,28 @@ function timeAgo(t) {
 
 // 未注册列表轻量轮询：仅在设备上下线/状态变化时才重绘
 async function pollUnreg() {
+    if (s.p !== 'unregistered') return;
     try {
-        var r = await fetch('/api/unregistered');
-        var list = await r.json();
-        if (!Array.isArray(list)) return;
-        var sig = list.map(function(x) { return x.id + ':' + x.status; }).join(',');
-        if (sig !== (s._unregSig || '')) lu();
+        var list = asList(await apiGet('/api/unregistered'));
+        if (s.p !== 'unregistered') return;
+        if (_unregSignature(list) !== (s._unregSig || '')) lu();
     } catch (e) {}
 }
 
 
 // 【F-05】 设备授权 // async function ar()
 async function ar(id) {
-    var store = document.getElementById('store_' + id).value;
-    
+    var seq = (s._authSeq || 0) + 1;
+    s._authSeq = seq;
+    var storeEl = document.getElementById('store_' + id);
+    if (!storeEl) return;
+    var store = storeEl.value;
+
     // 获取该店铺的房间列表
     var rooms;
     try { rooms = asList(await apiGet('/api/rooms?store=' + encodeURIComponent(store))); }
     catch (e) { alert('读取房间列表失败: ' + e.message); return; }
+    if (seq !== s._authSeq || s.p !== 'unregistered') return;
     if (rooms.length === 0) {
         alert('该店铺还没有房间，请先创建房间');
         return;
@@ -7354,7 +7371,7 @@ async function refreshRoomDots() {
     catch (e) { console.error('房间在线状态读取失败:', e.message); return; }
     if (s.p !== 'devices') return;
     var map = {};
-    list.forEach(function(d) { if (d.status === 'online' && d.room_id) map[d.room_id] = true; });
+    list.forEach(function(d) { if (d.authorized === 1 && d.status === 'online' && d.room_id) map[d.room_id] = true; });
     s._roomOnline = map;
     applyRoomDots();
 }

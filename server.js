@@ -2064,6 +2064,19 @@ mqttClient.on('message', (topic, message) => {
 //    接收设备状态/注册消息，更新数据库，发授权响应
 // ============================================================================
 
+function findDeviceByIdentity(deviceId, fingerprint, cb) {
+  db.query("SELECT * FROM devices WHERE id = ? OR fingerprint = ? ORDER BY (status = 'blocked') DESC, (id = ?) DESC, LENGTH(id) ASC LIMIT 1",
+    [deviceId, fingerprint, deviceId], (err, rows) => {
+      if (err || (rows && rows.length)) return cb(err, rows && rows[0]);
+      const searchId = deviceId.substring(0, 32);
+      if (searchId.length < 8) return cb(null, null);
+      db.query('SELECT * FROM devices WHERE id LIKE ? ORDER BY LENGTH(id) ASC LIMIT 1',
+        [escapeLike(searchId) + '%'], (legacyErr, legacyRows) => {
+          cb(legacyErr, legacyRows && legacyRows[0]);
+        });
+    });
+}
+
 /**
  * MQTT 消息分发处理器
  * @param {string} topic - MQTT 主题（如 xvj/device/{id}/status）
@@ -2075,7 +2088,8 @@ function handleMqttMessage(topic, message) {
   if (topic === 'xvj/auth/response') {
     try {
       const data = JSON.parse(message);
-      if (data.action === 'deauthorize') {
+      if (data.action === 'deauthorize' && data.source !== 'server') {
+        if (!isSafeDeviceId(data.device_id)) return;
         console.log('📩 收到设备主动 deauthorize: ' + data.device_id);
         // blocked（屏蔽）设备不被降级，防止 block 接口自己的 MQTT 通知回环覆盖屏蔽状态
         // 回退到 fingerprint：装机漂移后设备自报的是指纹，只按 id 匹配会静默改成"没人掉线"
@@ -2131,69 +2145,56 @@ function handleMqttMessage(topic, message) {
         // 自报指纹必须过和 topic 同一道形状闸（64 位十六进制），否则它会把任意串带进
         // "WHERE id = ? OR fingerprint = ?" 的匹配；不合格就退回 deviceId，别拿脏值当身份
         const fingerprint = (isSafeDeviceId(data.fingerprint) && data.fingerprint) || deviceId;
-        const searchId = deviceId.substring(0, 32);
         // 心跳原文整条进 status_data：设备哪天多报几段堆栈就会超 TEXT 的 64KB，
         // STRICT_TRANS_TABLES 下是整条 UPDATE 失败（带回调，日志有痕迹，但后果是
         // 这台设备的 status/online_time 永远刷不动 —— 后台看起来一直离线）。
         // 状态文本是给人看的，截一份足够，不值得让它拖垮在线判定。
         const statusData = clampStr(message, 4000);
-        db.query(
-          "UPDATE devices SET status = ?, status_data = ?, online_time = NOW() WHERE (id = ? OR fingerprint = ? OR id LIKE ? OR id LIKE ?) AND status <> 'blocked'",
-          [isOnline ? 'online' : 'offline', statusData, deviceId, fingerprint, deviceId + '%', searchId + '%'],
-          (err, result) => {
-            if (err) console.error('更新设备状态失败:', err.message);
-            if (result && result.affectedRows > 0) {
-              // 心跳不写 operation_logs：30s/台的频率会无界膨胀该表，在线状态由 devices.status/online_time 表达
-              console.log((isOnline ? '✅ 心跳(online): ' : '⚪ 心跳(offline): ') + deviceId);
-            }
-            if (result && result.affectedRows === 0 && isOnline) {
-              console.log('📱 创建新设备记录: ' + deviceId);
-              db.query(
-                `INSERT INTO devices (id, name, fingerprint, model, hardware, mac, status, authorized, online_time, first_seen) 
-                 VALUES (?, ?, ?, ?, ?, ?, 'online', 0, NOW(), NOW())
-                 ON DUPLICATE KEY UPDATE status=IF(status<>'blocked','online',status), online_time=IF(status<>'blocked',NOW(),online_time), fingerprint=COALESCE(fingerprint, VALUES(fingerprint))`,
-                [deviceId, '未命名设备', fingerprint, clampStr(data.model, 100), clampStr(data.hardware, 100), clampStr(data.mac, 50)],
-                (nerr) => { if (nerr) console.error('❌ 心跳建新设备失败:', deviceId, nerr.message); }
-              );
-            } else if (result && result.affectedRows > 0) {
-              console.log('✅ 设备状态已更新: ' + deviceId);
-            }
-            // 设备版本上报：status 消息携带 version/version_code 时同步 device_versions
+        findDeviceByIdentity(deviceId, fingerprint, (err, device) => {
+          if (err) return console.error('查询设备身份失败:', err.message);
+          if (device && device.status === 'blocked') return;
+          if (!device && !isOnline) return;
+          const done = (writeErr, result) => {
+            if (writeErr) return console.error('更新设备状态失败:', writeErr.message);
+            if (!result || result.affectedRows === 0) return;
+            // 心跳不写 operation_logs：30s/台的频率会无界膨胀该表，在线状态由 devices.status/online_time 表达
+            console.log((isOnline ? '✅ 心跳(online): ' : '⚪ 心跳(offline): ') + deviceId);
             if (data.version || data.version_code) {
               const vCode = parseInt(data.version_code, 10) || 0;
-              const vName = clampStr(data.version, 50);   // device_versions.version 是 VARCHAR(50)
-              reportDeviceVersion(deviceId, vName, vCode);
+              reportDeviceVersion(device.id || deviceId, clampStr(data.version, 50), vCode);
             }
-            // 配置对账：心跳带回 rev 且不在下载中时，比一比房间真值，落后了就补发同步
-            if (isOnline && data.rev && data.syncing !== true) {
-              reconcileDeviceRev(deviceId, data.rev);
-            }
-            // 墙板与屏幕的瞬时状态：归到规范 id 再记账（【S-06i】）。这一跳没带的字段就是"清掉显示"，
-            // 不是"保持原样"—— 设备把墙板关了、或本机换了块屏，界面不能再留着旧值。
+            if (isOnline && data.rev && data.syncing !== true) reconcileDeviceRev(device.id || deviceId, data.rev);
             resolveDeviceId(deviceId, function (canonId) {
-              // 本机屏幕像素：编辑器"输出基准"那一栏拿它一键填（#177）。瞬时状态，
-              // 这一跳没带就是"不知道"，界面上不该留着上一块屏的尺寸。
               rememberDeviceScreen(canonId, data.screen_w, data.screen_h, isOnline);
-              // 副屏（1080/eDP）此刻通着没有：设备卡上的「副屏」开关按它渲染，开关动作后设备会补一跳。
-              // 不带这个字段 = 老 APK 或没有 eDP 链，界面上显示"不支持"，不要沿用上一台的值。
               rememberDeviceAux(canonId, data.secondary_display, isOnline);
-              // 近期收到的帧（【S-06f】）：心跳顺带带一份，学习窗之外的时间也能看见总线上在跑什么。
-              // 同样遵循"这一跳没带 = 不知道"，不让设备熄了或换了场景后界面上还挂着旧帧。
               rememberDeviceFrames(canonId, data.frames, isOnline);
             });
+          };
+          if (device) {
+            db.query("UPDATE devices SET status = ?, status_data = ?, online_time = NOW() WHERE id = ? AND status <> 'blocked'",
+              [isOnline ? 'online' : 'offline', statusData, device.id], done);
+          } else {
+            console.log('📱 创建新设备记录: ' + deviceId);
+            db.query(
+              `INSERT INTO devices (id, name, fingerprint, model, hardware, mac, status, authorized, online_time, first_seen)
+               SELECT ?, ?, ?, ?, ?, ?, 'online', 0, NOW(), NOW()
+               WHERE NOT EXISTS (SELECT 1 FROM devices WHERE fingerprint = ? AND status = 'blocked')
+               ON DUPLICATE KEY UPDATE status=IF(status<>'blocked','online',status), online_time=IF(status<>'blocked',NOW(),online_time), fingerprint=COALESCE(fingerprint, VALUES(fingerprint))`,
+              [deviceId, '未命名设备', fingerprint, clampStr(data.model, 100), clampStr(data.hardware, 100), clampStr(data.mac, 50), fingerprint],
+              done);
           }
-        );
+        });
         break;
       }
       case 'request':
         console.log('🔐 设备请求授权状态: ' + deviceId);
         // 与心跳同一道回退：装机漂移后自报的是指纹，只按 id 查会答成"设备未注册"
-        db.query('SELECT authorized, room_id FROM devices WHERE id = ? OR fingerprint = ?', [deviceId, deviceId], (err, rows) => {
-          if (err || !rows || rows.length === 0) {
+        findDeviceByIdentity(deviceId, deviceId, (err, device) => {
+          if (err || !device) {
             sendAuthResponse(deviceId, false, '设备未注册', '');
           } else {
-            const authorized = rows[0].authorized === 1;
-            sendAuthResponse(deviceId, authorized, authorized ? '已授权' : '未授权', rows[0].room_id);
+            const authorized = device.status !== 'blocked' && device.authorized === 1;
+            sendAuthResponse(deviceId, authorized, device.status === 'blocked' ? '设备已被屏蔽，请联系管理员' : (authorized ? '已授权' : '未授权'), authorized ? device.room_id : '');
           }
         });
         break;
@@ -2288,32 +2289,27 @@ function handleDeviceRegister(deviceId, data) {
   
   // 查询设备是否已授权
   console.log(`🔎 开始查询设备: ${deviceId}, 指纹: ${fingerprint}`);
-  db.query(
-    'SELECT * FROM devices WHERE id = ? OR fingerprint = ?',
-    [deviceId, fingerprint],
-    (err, results) => {
-      console.log(`🔎 SELECT callback: err=${err ? err.message : 'null'}, results.length=${results ? results.length : 'undefined'}`);
+  findDeviceByIdentity(deviceId, fingerprint, (err, device) => {
       if (err) {
         console.error('❌ 查询设备失败:', err.message);
         return;
       }
-      
-      if (results.length === 0) {
+
+      if (!device) {
         // 新设备 - 默认不自动授权，需要后台手动审核
         console.log(`⚠️ 新设备尝试注册: ${deviceId}, 指纹: ${fingerprint}`);
         db.query(
           `INSERT INTO devices (id, name, fingerprint, model, hardware, mac, status, authorized, online_time, first_seen)
-           VALUES (?, ?, ?, ?, ?, ?, 'online', 0, NOW(), NOW())
+           SELECT ?, ?, ?, ?, ?, ?, 'online', 0, NOW(), NOW()
+           WHERE NOT EXISTS (SELECT 1 FROM devices WHERE fingerprint = ? AND status = 'blocked')
            ON DUPLICATE KEY UPDATE status=IF(status<>'blocked','online',status), online_time=IF(status<>'blocked',NOW(),online_time)`,
-          [deviceId, clampStr(data.device_id, 64) || deviceId, fingerprint, clampStr(data.model, 100), clampStr(data.hardware, 100), clampStr(data.mac, 50)],
+          [deviceId, clampStr(data.device_id, 64) || deviceId, fingerprint, clampStr(data.model, 100), clampStr(data.hardware, 100), clampStr(data.mac, 50), fingerprint],
           // 这条以前没有回调：注册入库一旦失败（旧库列宽不匹配、设备刷超长字段），
           // 现象只是"后台查无此机"，journal 里一个字都不留。至少把错误留在日志里。
           (rerr) => { if (rerr) console.error('❌ 新设备注册入库失败:', deviceId, rerr.message); }
         );
         sendAuthResponse(deviceId, false, '等待审核授权', '');
       } else {
-        const device = results[0];
-
         // 屏蔽（忽略）设备：拒绝注册且不更新状态，防止删除后重新注册复活
         if (device.status === 'blocked') {
           console.log(`⛔ 屏蔽设备尝试上线: ${deviceId}`);
@@ -2334,8 +2330,8 @@ function handleDeviceRegister(deviceId, data) {
           db.query(
             `UPDATE devices SET status='online', online_time=NOW(), 
              fingerprint=?, model=?, hardware=?, mac=? 
-             WHERE id = ?`,
-            [fingerprint, clampStr(data.model, 100), clampStr(data.hardware, 100), clampStr(data.mac, 50), deviceId],
+             WHERE id = ? AND status <> 'blocked'`,
+            [fingerprint, clampStr(data.model, 100), clampStr(data.hardware, 100), clampStr(data.mac, 50), device.id],
             (uerr) => { if (uerr) console.error('❌ 设备信息更新失败:', deviceId, uerr.message); }
           );
           
@@ -2361,9 +2357,11 @@ function sendAuthResponse(deviceId, authorized, message, roomId) {
   // 如果授权成功，获取房间的素材配置
   if (authorized && roomId) {
     // 同步获取房间素材配置
-    const roomQuery = `SELECT config FROM rooms WHERE id = ?`;
-    db.query(roomQuery, [roomId], (err, results) => {
-      if (!err && results.length > 0) {
+    const roomQuery = `SELECT r.config FROM rooms r JOIN devices d ON d.id = ?
+      WHERE r.id = ? AND d.authorized = 1 AND d.status <> 'blocked'`;
+    db.query(roomQuery, [deviceId, roomId], (err, results) => {
+      if (err) return console.error('查询授权状态失败:', err.message);
+      if (results.length > 0) {
         try {
           const roomConfig = parseRoomConfig(results[0].config);
 
@@ -2400,15 +2398,14 @@ function sendAuthResponse(deviceId, authorized, message, roomId) {
           pubMqtt(topic, payload);
         }
       } else {
-        // 查不到房间配置，也发送授权响应
+        // 授权在取配置期间已被撤销，不能再把旧授权状态发给设备
         const payload = JSON.stringify({
           action: 'auth_result',
           device_id: deviceId,
-          authorized: true,
-          message: message,
-          room_id: roomId || '',
+          authorized: false,
+          message: '授权状态已变更',
+          room_id: '',
           folder_mappings: {},
-          debug: false,
           timestamp: Date.now()
         });
         pubMqtt(topic, payload);
@@ -2664,31 +2661,34 @@ app.get('/api/devices', (req, res) => {
 //    设备端按 payload 里的 device_id 自己比对认领，不匹配就忽略。
 function publishAuthRevoked(deviceId, reason) {
   pubMqtt('xvj/auth/response',
-    JSON.stringify({ action: 'deauthorize', device_id: deviceId, message: reason }), { qos: 1 });
+    JSON.stringify({ action: 'deauthorize', device_id: deviceId, message: reason, source: 'server' }), { qos: 1 });
 }
 
 // 【S-05d】 删除设备记录 — 仅限未授权设备；级联清理版本/日志，通知设备端授权失效
 // 注意：设备若仍在线会重新注册再次出现，要永久屏蔽请用「忽略」（POST /api/devices/:id/block）
 app.delete('/api/devices/:id', (req, res) => {
   const did = req.params.id;
-  db.query('SELECT authorized FROM devices WHERE id = ?', [did], (err, rows) => {
+  withTransaction(async conn => {
+    const rows = await queryConnection(conn, 'SELECT authorized, status FROM devices WHERE id = ? FOR UPDATE', [did]);
+    if (!rows.length) return { status: 404, error: '设备不存在' };
+    if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能删除黑名单记录' };
+    if (rows[0].authorized === 1) return { status: 409, error: '设备已授权，请先解绑或废止后再删除' };
+    await queryConnection(conn, 'DELETE FROM device_versions WHERE device_id = ?', [did]);
+    await queryConnection(conn, 'DELETE FROM device_logs WHERE device_id = ?', [did]);
+    await queryConnection(conn, 'DELETE FROM devices WHERE id = ?', [did]);
+    return { success: true };
+  }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: '设备不存在' });
-    if (rows[0].authorized === 1) return res.status(409).json({ error: '设备已授权，请先解绑或废止后再删除' });
+    if (result.error) return res.status(result.status).json({ error: result.error });
     publishAuthRevoked(did, '设备记录已被删除');
     // 清身份映射缓存：行都删了还留着"自报 id → 已删 id"，会把后续日志挂到不存在的设备上
     deviceIdCache.forEach((v, k) => { if (v.id === did) deviceIdCache.delete(k); });
     deviceScreenAt.delete(did);    // 自报屏幕像素同理（#177）
+    deviceAuxAt.delete(did);
     deviceFramesAt.delete(did);    // 近期帧台账同理（【S-06f】）——删了设备，它那条总线记录不该还浮在列表上
-    db.query('DELETE FROM device_versions WHERE device_id = ?', [did], () => {
-      db.query('DELETE FROM device_logs WHERE device_id = ?', [did], () => {
-        db.query('DELETE FROM devices WHERE id = ?', [did], (err2) => {
-          if (err2) return res.status(500).json({ error: err2.message });
-          logAction('delete', 'device', { id: did });
-          res.json({ success: true });
-        });
-      });
-    });
+    revReconcileAt.delete(did);
+    logAction('delete', 'device', { id: did });
+    res.json({ success: true });
   });
 });
 
@@ -2696,16 +2696,21 @@ app.delete('/api/devices/:id', (req, res) => {
 // register/status 上线消息不再使其复活，也不出现在未注册列表
 app.post('/api/devices/:id/block', (req, res) => {
   const deviceId = req.params.id;
-  db.query('SELECT authorized FROM devices WHERE id = ?', [deviceId], (err, rows) => {
+  withTransaction(async conn => {
+    const rows = await queryConnection(conn, 'SELECT authorized, status FROM devices WHERE id = ? FOR UPDATE', [deviceId]);
+    if (!rows.length) return { status: 404, error: '设备不存在' };
+    if (rows[0].authorized === 1) return { status: 409, error: '设备已授权，不能屏蔽运行中的设备' };
+    if (rows[0].status === 'blocked') return { success: true, unchanged: true };
+    await queryConnection(conn, "UPDATE devices SET status = 'blocked', authorized = 0, room_id = NULL WHERE id = ?", [deviceId]);
+    return { success: true };
+  }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: '设备不存在' });
-    if (rows[0].authorized === 1) return res.status(409).json({ error: '设备已授权，不能屏蔽运行中的设备' });
-    db.query("UPDATE devices SET status = 'blocked', authorized = 0, room_id = NULL WHERE id = ?", [deviceId], (err2) => {
-      if (err2) return res.status(500).json({ error: err2.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    if (!result.unchanged) {
       publishAuthRevoked(deviceId, '设备已被屏蔽');
       logAction('block', 'device', { device_id: deviceId });
-      res.json({ success: true });
-    });
+    }
+    res.json({ success: true });
   });
 });
 
@@ -3236,24 +3241,18 @@ app.delete('/api/rooms/:roomId/materials/:materialId', (req, res) => {
 // 【S-05b】 废止设备（远程禁用）
 app.post('/api/devices/:id/deauthorize', (req, res) => {
   const deviceId = req.params.id;
-
-  // 与 block 对齐：先确认设备存在。否则对一个不存在的 id 也会回 success，
-  // 还顺带往 xvj/auth/response 广播一发 nobody 的 deauthorize（日志里看不出是打空的）
-  db.query('SELECT id FROM devices WHERE id = ?', [deviceId], (err, rows) => {
+  withTransaction(async conn => {
+    const rows = await queryConnection(conn, 'SELECT status FROM devices WHERE id = ? FOR UPDATE', [deviceId]);
+    if (!rows.length) return { status: 404, error: '设备不存在' };
+    if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能通过解绑解除屏蔽' };
+    await queryConnection(conn, 'UPDATE devices SET authorized = 0, status = "deauthorized", room_id = NULL WHERE id = ?', [deviceId]);
+    return { success: true };
+  }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: '设备不存在' });
-
-    // 操作数据库：更新 devices 表，将授权状态设为 0（与 block 对齐清 room_id，废止后不再挂在房间上）
-    db.query(
-      'UPDATE devices SET authorized = 0, status = "deauthorized", room_id = NULL WHERE id = ?',
-      [deviceId],
-      (err2) => {
-        if (err2) return res.status(500).json({ error: err2.message });
-        publishAuthRevoked(deviceId, '设备已被废止');
-        logAction('deauthorize', 'device', { device_id: deviceId });
-        res.json({ success: true, message: '设备已废止' });
-      }
-    );
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    publishAuthRevoked(deviceId, '设备已被废止');
+    logAction('deauthorize', 'device', { device_id: deviceId });
+    res.json({ success: true, message: '设备已废止' });
   });
 });
 
@@ -3270,27 +3269,26 @@ app.post('/api/devices/:id/authorize', (req, res) => {
   // 先查设备，用DB中的id字段作为MQTT topic ID（APK订阅用的是这个）
   // 与 deauthorize/block 对齐：不存在直接 404。以前这里对不存在的 id 也回 success，
   // 还往 xvj/auth/response 广播一发 nobody 的授权 —— 界面显示"已授权"，其实一台都没动
-  db.query('SELECT id FROM devices WHERE id = ?', [deviceId], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: '设备不存在' });
+  withTransaction(async conn => {
+    const rows = await queryConnection(conn, 'SELECT id, status FROM devices WHERE id = ? FOR UPDATE', [deviceId]);
+    if (!rows.length) return { status: 404, error: '设备不存在' };
+    if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能重新授权' };
+    if (roomId) {
+      const rooms = await queryConnection(conn, 'SELECT id FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
+      if (!rooms.length) return { status: 400, error: '绑定房间不存在' };
+    }
     const mqttId = rows[0].id;
-    // 日志放在存在性校验之后：打在前面时，探测/打空的请求也会在 journal 里留下
-    // "授权到店铺"，排查时看不出是真授权还是空跑
+    await queryConnection(conn,
+      "UPDATE devices SET authorized = 1, status = IF(status = 'online', 'online', 'offline'), store = ?, room_id = ? WHERE id = ?",
+      [store, roomId, mqttId]);
+    return { success: true, mqttId: mqttId };
+  }, (err, result) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
     console.log('授权到店铺:', deviceId, '->', store, '房间:', roomId);
-
-    // 更新授权状态
-    db.query(
-      'UPDATE devices SET authorized = 1, status = "online", store = ?, room_id = ? WHERE id = ?',
-      [store, roomId, mqttId],
-      (err2) => {
-        if (err2) return res.status(500).json({ error: err2.message });
-
-        // 发送授权消息给设备（MQTT topic使用DB中的真实id）
-        sendAuthResponse(mqttId, true, '已授权', roomId || '');
-        logAction('authorize', 'device', { device_id: mqttId, store, room_id: roomId });
-        res.json({ success: true, message: '设备已授权到: ' + store + (roomId ? '，房间: ' + roomId : '') });
-      }
-    );
+    sendAuthResponse(result.mqttId, true, '已授权', roomId || '');
+    logAction('authorize', 'device', { device_id: result.mqttId, store, room_id: roomId });
+    res.json({ success: true, message: '设备已授权到: ' + store + (roomId ? '，房间: ' + roomId : '') });
   });
 });
 
@@ -4773,25 +4771,34 @@ app.delete('/api/rooms/:id/pad', (req, res) => {
 // 【S-05h】 绑定设备到房间（更新 devices.room_id）+ 立刻把新房子的播放配置推给它
 // 不推的话设备要等到下次重启/重新注册才拿到素材，界面上看就是"绑了没反应"
 app.post('/api/devices/:id/bind-room', (req, res) => {
-  const { room_id } = req.body;
+  const roomId = (req.body || {}).room_id || null;
   const id = req.params.id;
-  db.query('UPDATE devices SET room_id = ? WHERE id = ?', [room_id, id], (err) => {
-    if (err) return res.status(500).json({error:err.message});
-    // 查房间名称用于日志 + 房间 config 用于下发
-    db.query('SELECT r.name as room_name, r.config as room_config, d.name as device_name, d.fingerprint, d.authorized FROM devices d LEFT JOIN rooms r ON r.id = ? WHERE d.id = ?', [room_id, id], (err2, rows) => {
-      const room = rows && rows[0];
-      logAction('bind_room', 'device', {
-        device_id: id,
-        device_name: room ? room.device_name : null,
-        room_id: room_id,
-        room_name: room ? room.room_name : null
-      });
-      // 只有已授权的设备才推配置（未授权的真机收到也不会播，且不该绕过授权流程）
-      if (room && room.authorized === 1 && room_id && room.room_config !== null && room.room_config !== undefined) {
-        notifyDeviceRoomConfig({ id: id, fingerprint: room.fingerprint }, room_id, room.room_config, 'bind-room');
-      }
-      res.json({success:true});
+  withTransaction(async conn => {
+    const rows = await queryConnection(conn, 'SELECT name, fingerprint, authorized, status FROM devices WHERE id = ? FOR UPDATE', [id]);
+    if (!rows.length) return { status: 404, error: '设备不存在' };
+    if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能绑定房间' };
+    if (rows[0].authorized !== 1) return { status: 409, error: '设备未授权，不能绑定房间' };
+    let room = null;
+    if (roomId) {
+      const rooms = await queryConnection(conn, 'SELECT id, name, config FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
+      if (!rooms.length) return { status: 400, error: '绑定房间不存在' };
+      room = rooms[0];
+    }
+    await queryConnection(conn, 'UPDATE devices SET room_id = ? WHERE id = ?', [roomId, id]);
+    return { success: true, device: rows[0], room: room };
+  }, (err, result) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    logAction('bind_room', 'device', {
+      device_id: id,
+      device_name: result.device.name,
+      room_id: roomId,
+      room_name: result.room ? result.room.name : null
     });
+    if (result.room && result.room.config !== null && result.room.config !== undefined) {
+      notifyDeviceRoomConfig({ id: id, fingerprint: result.device.fingerprint }, roomId, result.room.config, 'bind-room');
+    }
+    res.json({ success: true });
   });
 });
 

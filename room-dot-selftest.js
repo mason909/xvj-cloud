@@ -1,5 +1,5 @@
 // 一次性自检：房间 tab 在线小绿点（refreshRoomDots / applyRoomDots）。
-// 风险全在「点该不该亮」和「重复轮询不能叠点」：设备在线判定只看 status==='online' 且有 room_id；
+// 风险全在「点该不该亮」和「重复轮询不能叠点」：只认已授权、在线且有 room_id 的设备；
 // 刷新只增删 .room-dot，不重画 tab。
 const fs = require('fs');
 const path = require('path');
@@ -74,13 +74,15 @@ const dotsOf = (tab) => tab.children.filter(c => c.className === 'room-dot').len
   eq('30s 轮询已接', /setInterval\(refreshRoomDots, 30000\)/.test(src), true);
   eq('rd() 重绘后立刻补点', /document\.getElementById\('df'\)\.innerHTML = h;\s*\n\s*applyRoomDots\(\);/.test(src), true);
 
-  // 在线判定：只认 online + room_id
+  // 在线判定：只认已授权 + online + room_id
   let env = mkEnv([mkTab('r1'), mkTab('r2')]);
   env.setDevices([
-    { status: 'online', room_id: 'r1' },
-    { status: 'offline', room_id: 'r2' },
-    { status: 'online', room_id: null },
-    { status: 'online' }
+    { authorized: 1, status: 'online', room_id: 'r1' },
+    { authorized: 1, status: 'offline', room_id: 'r2' },
+    { authorized: 0, status: 'online', room_id: 'r2' },
+    { authorized: 1, status: 'blocked', room_id: 'r2' },
+    { authorized: 1, status: 'online', room_id: null },
+    { authorized: 1, status: 'online' }
   ]);
   await env.api.refreshRoomDots();
   eq('r1 在线亮灯', dotsOf(env.tabs[0]), 1);
@@ -93,7 +95,7 @@ const dotsOf = (tab) => tab.children.filter(c => c.className === 'room-dot').len
   eq('重复刷新只有一个点', dotsOf(env.tabs[0]), 1);
 
   // 状态翻转
-  env.setDevices([{ status: 'online', room_id: 'r2' }]);
+  env.setDevices([{ authorized: 1, status: 'online', room_id: 'r2' }]);
   await env.api.refreshRoomDots();
   eq('r1 掉线点撤掉', dotsOf(env.tabs[0]), 0);
   eq('r2 上线点补上', dotsOf(env.tabs[1]), 1);
@@ -109,7 +111,7 @@ const dotsOf = (tab) => tab.children.filter(c => c.className === 'room-dot').len
   eq('非数组当空处理', env.s._roomOnline, {});
 
   // 网络失败：不抛、不清旧点（保留上次真相，下轮再修）
-  env.setDevices([{ status: 'online', room_id: 'r1' }]);
+  env.setDevices([{ authorized: 1, status: 'online', room_id: 'r1' }]);
   await env.api.refreshRoomDots();
   env.rejectOnce();
   let threw = false;
