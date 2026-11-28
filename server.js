@@ -1757,7 +1757,7 @@ app.post('/api/pad/heartbeat', (req, res) => {
 // ============================================================================
 const PAD_ACTION_ALLOW = ['apply_material', 'gift_play', 'fx', 'fx_clear',
                           'pause_all', 'resume_all', 'stop_all'];
-const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED'];
+const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR'];
 const PAD_CMD_ACK_MS = 2000;
 const padCmdPending = new Map();   // cmd_id -> { res, timer, pad_id, device_id }
 const padCmdRate = new Map();      // pad_id -> { n, at }，1s 窗口
@@ -1817,6 +1817,9 @@ app.post('/api/pad/command', (req, res) => {
     if (PAD_FX_KINDS.indexOf(fxKind) === -1) return res.status(400).json({ error: 'fx.kind 不支持', code: 'CONFLICT' });
     fxValue = Number(body.value);
     if (!Number.isFinite(fxValue)) return res.status(400).json({ error: 'fx.value 必须是数字', code: 'CONFLICT' });
+    if (fxKind === 'COLOR' && (typeof body.value !== 'number' || !Number.isInteger(fxValue) || fxValue < 0 || fxValue > 6)) {
+      return res.status(400).json({ error: 'COLOR 只能是 0~6 的整数', code: 'CONFLICT' });
+    }
   }
 
   db.query('SELECT p.id, p.room_id, p.name FROM room_pads p JOIN rooms r ON r.id = p.room_id WHERE p.token_hash = ? LIMIT 1',
