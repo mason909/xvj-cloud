@@ -260,7 +260,7 @@ const config = require('./config');
  * @param {string} target - 操作对象（如 'material'/'device'/'room'）
  * @param {object} details - 详细信息（JSON 序列化后存储）
  */
-function logAction(action, target, details) {
+function logAction(action, target, details, cb) {
   // details 是 undefined 时 JSON.stringify 返回 undefined（不是字符串 "undefined"），
   // mysql2 会在"绑参阶段"同步抛 Bind parameters must not contain undefined —— 那是 throw 而不是
   // 回调里的 err，会把调用方整个请求打成 500（POST /api/log 不带 detail 就是这条路径）。
@@ -270,10 +270,15 @@ function logAction(action, target, details) {
   else if (details !== undefined && details !== null) {
     try { detailJson = JSON.stringify(details); } catch (e) { detailJson = String(details); }
   }
-  db.query("INSERT INTO operation_logs (action, target, details) VALUES (?, ?, ?)",
-    [action, target, detailJson],
-    (err) => { if (err) console.error('日志记录失败:', err.message); }
-  );
+  if (detailJson && detailJson.length > 60000) detailJson = detailJson.slice(0, 60000) + '…(截断)';
+  const done = err => {
+    if (err) console.error('日志记录失败:', err.message);
+    if (cb) cb(err);
+  };
+  try {
+    db.query("INSERT INTO operation_logs (action, target, details) VALUES (?, ?, ?)",
+      [clampStr(typeof action === 'string' ? action.trim() : '', 50), clampStr(typeof target === 'string' ? target.trim() : '', 50), detailJson], done);
+  } catch (e) { done(e); }
 }
 
 // operation_logs 保留策略：每小时清一次 30 天前的记录（分批防大事务）
@@ -1244,6 +1249,24 @@ function clampLimit(v, dflt, max) {
   return Math.min(n, max);
 }
 
+function clampOffset(v) {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 1000000) : 0;
+}
+
+function logDateMs(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return NaN;
+  return Math.round(n);
+}
+
+function escapeLike(v) {
+  return String(v).replace(/[\\%_]/g, ch => '\\' + ch);
+}
+
+const DEVICE_LOG_MODULE_SQL = "CASE WHEN LOWER(SUBSTRING_INDEX(message, ' ', 1)) IN ('error','warn','info','debug') THEN SUBSTRING_INDEX(SUBSTRING_INDEX(message, ' ', 2), ' ', -1) ELSE '' END";
+
 /**
  * 删单个文件，失败只记日志。
  * 文件末尾的 uncaughtException 处理器现在会 exit(1)（僵尸进程比重启更糟），而这些
@@ -2182,7 +2205,9 @@ function handleMqttMessage(topic, message) {
               if (err) return console.error('写device_logs失败:', err.message);
               // 防膨胀：约2%概率触发，按设备分区各保留最新 2000 条（全局上限会被多台设备分摊掉排障窗口）
               if (Math.random() < 0.02) {
-                db.query('DELETE FROM device_logs WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY id DESC) rn FROM device_logs) t WHERE rn > 2000)');
+                db.query('DELETE FROM device_logs WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY id DESC) rn FROM device_logs) t WHERE rn > 2000)', err => {
+                  if (err) console.error('device_logs 清理失败:', err.message);
+                });
               }
             }
           );
@@ -4101,26 +4126,45 @@ app.post("/api/folders/note", (req, res) => {
 });
 
 // 【S-08a】 查询操作日志（从 operation_logs 表读取）
-// 【S-08a】 查询操作日志（从 operation_logs 表读取）
 // target/action 是等值筛（下拉直接给候选值），q 是 LIKE 模糊查 details（里面是 JSON，
-// 想按房间 id / 素材 id 找就得 substring）。LIKE 前的 % 与 _ 必须转义，
-// 否则用户输 "01" 会命中 "A010"、输 "%" 变成全表匹配。
-app.get('/api/logs', (req, res) => {
-  const limit = clampLimit(req.query.limit, 20, 500);
+// 想按房间 id / 素材 id 找就得 substring）。LIKE 前的 % 与 _ 必须转义。
+app.get('/api/logs', requireAuth, (req, res) => {
+  const limit = clampLimit(req.query.limit, 50, 500);
+  const offset = clampOffset(req.query.offset);
   const where = [];
   const args = [];
   const target = clampStr(req.query.target, 50);
   const action = clampStr(req.query.action, 50);
   const q = clampStr(req.query.q, 100);
+  const from = logDateMs(req.query.from);
+  const to = logDateMs(req.query.to);
+  if (Number.isNaN(from) || Number.isNaN(to) || (from !== null && to !== null && from > to)) {
+    return res.status(400).json({ error: 'invalid time range' });
+  }
   if (target && target !== 'all') { where.push('target = ?'); args.push(target); }
   if (action && action !== 'all') { where.push('action = ?'); args.push(action); }
-  if (q) { where.push('details LIKE ?'); args.push('%' + q.replace(/[\\%_]/g, ch => '\\' + ch) + '%'); }
-  const sql = "SELECT id, action, target, details, created_at FROM operation_logs" +
-    (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY id DESC LIMIT ?';
-  args.push(limit);
-  db.query(sql, args, (err, rows) => {
-    if (err) return res.status(500).json({error:err.message});
-    res.json(rows);
+  if (q) { where.push('details LIKE ?'); args.push('%' + escapeLike(q) + '%'); }
+  if (from !== null) { where.push('created_at >= FROM_UNIXTIME(?)'); args.push(from / 1000); }
+  if (to !== null) { where.push('created_at <= FROM_UNIXTIME(?)'); args.push(to / 1000); }
+  const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
+  db.query("SELECT COUNT(*) AS total FROM operation_logs" + whereSql, args, (countErr, counts) => {
+    if (countErr) return res.status(500).json({ error: countErr.message });
+    db.query("SELECT id, action, target, details, created_at FROM operation_logs" + whereSql + " ORDER BY id DESC LIMIT ? OFFSET ?",
+      args.concat([limit, offset]), (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+        const total = counts && counts[0] ? Number(counts[0].total) : 0;
+        res.json({ logs: rows || [], total, limit, offset, has_more: offset + (rows || []).length < total });
+      });
+  });
+});
+
+app.get('/api/logs/facets', requireAuth, (req, res) => {
+  db.query("SELECT action, target, COUNT(*) AS n FROM operation_logs GROUP BY action, target ORDER BY n DESC, action, target", (err, rows) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json({
+      actions: [...new Set((rows || []).map(r => r.action).filter(Boolean))].sort(),
+      targets: [...new Set((rows || []).map(r => r.target).filter(Boolean))].sort()
+    });
   });
 });
 
@@ -4237,23 +4281,53 @@ app.get('/api/room-materials-v2/:roomId', (req, res) => {
 
 // ==================== 设备日志 API（远程 DEBUG） ====================
 // 【S-08b】 查询设备日志（从 device_logs 表读取，支持按 device_id / level 筛选）
-app.get('/api/device_logs', (req, res) => {
-  // 前端日志页固定要 1000 条，上限留到 2000；负数/非数字回落 100（见 clampLimit）
-  const limit = clampLimit(req.query.limit, 100, 2000);
-  const deviceId = req.query.device_id;
-  const level = (req.query.level || '').toUpperCase();
-  let sql = "SELECT * FROM device_logs";
-  let params = [];
-  const conds = [];
-  if (deviceId) { conds.push("device_id = ?"); params.push(deviceId); }
-  if (level && ['ERROR', 'WARN', 'INFO', 'DEBUG'].includes(level)) { conds.push("level = ?"); params.push(level); }
-  if (conds.length) sql += " WHERE " + conds.join(' AND ');
-  sql += " ORDER BY id DESC LIMIT ?";
-  params.push(limit);
-  db.query(sql, params, (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json(rows);
-  });
+app.get('/api/device_logs', requireAuth, (req, res) => {
+  const limit = clampLimit(req.query.limit, 100, 500);
+  const offset = clampOffset(req.query.offset);
+  const deviceId = clampStr(req.query.device_id, 128);
+  const level = String(req.query.level || '').toUpperCase();
+  const module = clampStr(req.query.module, 64);
+  const q = clampStr(req.query.q, 100);
+  const from = logDateMs(req.query.from);
+  const to = logDateMs(req.query.to);
+  if (Number.isNaN(from) || Number.isNaN(to) || (from !== null && to !== null && from > to)) {
+    return res.status(400).json({ error: 'invalid time range' });
+  }
+  const base = [];
+  const baseArgs = [];
+  if (deviceId) { base.push('device_id = ?'); baseArgs.push(deviceId); }
+  if (q) { base.push('message LIKE ?'); baseArgs.push('%' + escapeLike(q) + '%'); }
+  if (from !== null) { base.push('created_at >= FROM_UNIXTIME(?)'); baseArgs.push(from / 1000); }
+  if (to !== null) { base.push('created_at <= FROM_UNIXTIME(?)'); baseArgs.push(to / 1000); }
+  const baseSql = base.length ? ' WHERE ' + base.join(' AND ') : '';
+  const conds = base.slice();
+  const args = baseArgs.slice();
+  if (level && ['ERROR', 'WARN', 'INFO', 'DEBUG'].includes(level)) { conds.push('level = ?'); args.push(level); }
+  if (module) { conds.push(DEVICE_LOG_MODULE_SQL + ' = ?'); args.push(module); }
+  const whereSql = conds.length ? ' WHERE ' + conds.join(' AND ') : '';
+  db.query("SELECT COUNT(*) AS total, SUM(level = 'ERROR') AS errors, SUM(level = 'WARN') AS warns, SUM(level = 'INFO') AS infos, SUM(level = 'DEBUG') AS debugs FROM device_logs" + baseSql,
+    baseArgs, (countErr, counts) => {
+      if (countErr) return res.status(500).json({ error: countErr.message });
+      db.query("SELECT id, device_id, log_time, level, message, created_at FROM device_logs" + whereSql + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        args.concat([limit, offset]), (err, rows) => {
+          if (err) return res.status(500).json({ error: err.message });
+          db.query("SELECT " + DEVICE_LOG_MODULE_SQL + " AS module, COUNT(*) AS n FROM device_logs" + baseSql +
+            " GROUP BY module HAVING module <> '' ORDER BY n DESC, module LIMIT 100", baseArgs, (moduleErr, moduleRows) => {
+            if (moduleErr) return res.status(500).json({ error: moduleErr.message });
+            db.query("SELECT device_id FROM device_logs" + baseSql + " GROUP BY device_id ORDER BY MAX(id) DESC LIMIT 200", baseArgs, (deviceErr, deviceRows) => {
+              if (deviceErr) return res.status(500).json({ error: deviceErr.message });
+              const c = counts && counts[0] || {};
+              const total = Number(c.total || 0);
+              res.json({
+                logs: rows || [], total, limit, offset, has_more: offset + (rows || []).length < total,
+                levels: { error: Number(c.errors || 0), warn: Number(c.warns || 0), info: Number(c.infos || 0), debug: Number(c.debugs || 0) },
+                modules: (moduleRows || []).map(r => ({ name: r.module, count: Number(r.n) })),
+                devices: (deviceRows || []).map(r => r.device_id)
+              });
+            });
+          });
+        });
+    });
 });
 
 // 【S-11a】 店铺列表（含房间/设备计数；设备数按 设备→房间→店铺 链路 JOIN，不依赖 devices.store 冗余字段）
@@ -4890,7 +4964,22 @@ function initDatabase() {
         action VARCHAR(50),
         target VARCHAR(50),
         details TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_action_created (action, created_at),
+        INDEX idx_target_created (target, created_at),
+        INDEX idx_created_at (created_at)
+      )
+    `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS device_logs (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        device_id VARCHAR(128) NOT NULL,
+        log_time VARCHAR(32) DEFAULT '',
+        level VARCHAR(16) DEFAULT 'info',
+        message TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_device_time (device_id, log_time DESC),
+        INDEX idx_created (created_at)
       )
     `),
     ddl(`
@@ -5167,11 +5256,12 @@ app.post('/api/versions/:id/push-to-all', (req, res) => {
 
 // 操作日志接口
 app.post('/api/log', (req, res) => {
-  const { action, type, detail } = req.body;
-  logAction(action, type, detail);
-
-// 【S-08】 操作日志 // POST /api/log
-  res.json({ success: true });
+  const { action, type, detail } = req.body || {};
+  if (typeof action !== 'string' || !action.trim() || typeof type !== 'string' || !type.trim()) return res.status(400).json({ error: 'action and type are required' });
+  logAction(action, type, detail, err => {
+    if (err) return res.status(500).json({ error: '日志写入失败' });
+    res.json({ success: true });
+  });
 });
 
 // 全局错误日志中间件

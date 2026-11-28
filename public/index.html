@@ -465,6 +465,12 @@ body.nav-off .brand-name{display:inline}
 .log-row .lg-mod{color:#9c27b0;margin-right:4px}
 .log-row .lg-act{color:#2196f3}
 .log-row .lg-msg{color:#ccc;font-size:var(--fs-dense)}
+.log-filters{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.log-filters .tfsel{max-width:100%}
+.log-date{width:150px}
+.log-more{display:flex;justify-content:center;padding:12px}
+.log-empty{padding:30px;text-align:center;color:#666}
+@media(max-width:900px){.op-time{width:auto}.op-detail{margin-left:0}}
 </style>
 </head>
 <body>
@@ -522,24 +528,32 @@ body.nav-off .brand-name{display:inline}
 <div id="pl" style="display:none">
 <div style="padding:20px">
 <div class="toolbar">
-  <div style="display:flex;gap:8px;align-items:center">
-    <select id="logDeviceFilter" style="padding:4px 8px;background:#333;color:#fff;border:1px solid #555;border-radius:4px;font-size:var(--fs-meta)" onchange="loadDeviceLogs()">
+  <div class="log-filters">
+    <select id="logDeviceFilter" class="tfsel" onchange="loadDeviceLogs()">
       <option value="">全部设备</option>
     </select>
-    <select id="logLevelFilter" style="padding:4px 8px;background:#333;color:#fff;border:1px solid #555;border-radius:4px;font-size:var(--fs-meta)" onchange="loadDeviceLogs()">
+    <select id="logLevelFilter" class="tfsel" onchange="loadDeviceLogs()">
       <option value="">全部级别</option>
       <option value="error">ERROR</option>
       <option value="warn">WARN</option>
       <option value="info">INFO</option>
       <option value="debug">DEBUG</option>
     </select>
-    <button class="btn btn-secondary" onclick="loadDeviceLogs()">刷新</button>
+    <select id="logModuleFilter" class="tfsel" onchange="loadDeviceLogs()"><option value="">全部模块</option></select>
+    <input id="logQuery" class="tf" placeholder="搜索日志内容" style="width:180px" onkeydown="if(event.key==='Enter')loadDeviceLogs()">
+    <input id="logFrom" class="tf log-date" placeholder="开始时间" title="格式：YYYY-MM-DD HH:mm，例如 2026-11-29 08:00">
+    <span style="color:#666">至</span>
+    <input id="logTo" class="tf log-date" placeholder="结束时间" title="格式：YYYY-MM-DD HH:mm，例如 2026-11-29 23:59">
+    <button class="btn btn-secondary" onclick="loadDeviceLogs()">查询</button>
+    <button class="btn btn-secondary" onclick="exportLogs('device')">导出CSV</button>
     <label style="display:flex;align-items:center;gap:4px;font-size:var(--fs-meta);color:#888;cursor:pointer">
       <input type="checkbox" id="logAutoRefresh" onchange="toggleLogAutoRefresh()"> 自动刷新
     </label>
   </div>
 </div>
+<div id="logStats" class="log-stats"></div>
 <div id="logList" style="font-family:monospace;font-size:var(--fs-meta);background:#1a1a1a;border-radius:8px;padding:12px;max-height:75vh;overflow-y:auto;line-height:1.6"></div>
+<div id="logMoreWrap" class="log-more" style="display:none"><button class="btn btn-secondary" id="logMoreBtn" onclick="loadDeviceLogs(true)">加载更多</button></div>
 </div>
 </div>
 
@@ -588,7 +602,11 @@ body.nav-off .brand-name{display:inline}
       <option value="500">最近 500 条</option>
     </select>
     <input id="opSearch" class="tfsel" style="width:190px" placeholder="按房间/设备/素材 id 搜" onkeydown="if(event.key==='Enter')loadOpLogs()">
-    <button class="btn btn-secondary" onclick="loadOpLogs()">刷新</button>
+    <input id="opFrom" class="tf log-date" placeholder="开始时间" title="格式：YYYY-MM-DD HH:mm，例如 2026-11-29 08:00">
+    <span style="color:#666">至</span>
+    <input id="opTo" class="tf log-date" placeholder="结束时间" title="格式：YYYY-MM-DD HH:mm，例如 2026-11-29 23:59">
+    <button class="btn btn-secondary" onclick="loadOpLogs()">查询</button>
+    <button class="btn btn-secondary" onclick="exportLogs('op')">导出CSV</button>
     <label style="display:flex;align-items:center;gap:4px;font-size:var(--fs-meta);color:#888;cursor:pointer">
       <input type="checkbox" id="opAutoRefresh" onchange="toggleOpAutoRefresh()"> 自动刷新
     </label>
@@ -596,6 +614,7 @@ body.nav-off .brand-name{display:inline}
 </div>
 <div id="opNote" style="color:#8d8d8d;font-size:var(--fs-meta);margin-bottom:8px">服务端保留 30 天，心跳类事件不写入本表。</div>
 <div id="opList" style="font-family:monospace;font-size:var(--fs-meta);background:#1a1a1a;border-radius:8px;padding:12px;max-height:75vh;overflow-y:auto;line-height:1.6"></div>
+<div id="opMoreWrap" class="log-more" style="display:none"><button class="btn btn-secondary" id="opMoreBtn" onclick="loadOpLogs(true)">加载更多</button></div>
 </div>
 </div>
 
@@ -1101,6 +1120,13 @@ var s = {
     logAutoRefreshTimer: null,
     opAutoRefreshTimer: null,
     opLogs: [],
+    deviceLogs: [],
+    _opOpen: {},
+    _logSeq: 0,
+    _opLogSeq: 0,
+    _logKey: '',
+    _opLogKey: '',
+    _opFacetsLoaded: false,
     loadingMaterials: false,
     lmCallId: 0,
     _lmCallCounter: 0,
@@ -7135,12 +7161,18 @@ async function toggleRoomDebug() {
 // 操作日志
 async function logAction(action, type, detail) {
     try {
-        await fetch('/api/log', {
+        var r = await fetch('/api/log', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({action, type, detail})
         });
-    } catch(e) {}
+        var d = await r.json().catch(function() { return {}; });
+        if (!r.ok || !d || !d.success) {
+            console.error('操作日志写入失败:', action, (d && d.error) || ('HTTP ' + r.status));
+            return false;
+        }
+        return true;
+    } catch(e) { console.error('操作日志写入失败:', action, e.message); return false; }
 }
 
 
@@ -7940,91 +7972,147 @@ async function pushVersionToAll(versionId) {
 // 自动刷新的定时器句柄挂在【F-01】的 s.logAutoRefreshTimer 上（以前是页面底部再
 // `var s = s || {}` 补挂一个字段，现在主脚本里就定义好了，不再需要那行）。
 
-async function loadDeviceLogs(keepScroll) {
+function _logValue(id) { var el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; }
+
+function _logDateMs(value, endOfDay) {
+    var text = String(value || '').trim().replace(/\//g, '-');
+    if (!text) return null;
+    var m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(text);
+    if (!m) return NaN;
+    var hasTime = m[4] !== undefined;
+    var d = new Date(+m[1], +m[2] - 1, +m[3], hasTime ? +m[4] : (endOfDay ? 23 : 0), hasTime ? +m[5] : (endOfDay ? 59 : 0), hasTime ? +(m[6] || 0) : (endOfDay ? 59 : 0), endOfDay && !hasTime ? 999 : 0);
+    if (d.getFullYear() !== +m[1] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[3]
+        || (hasTime && (d.getHours() !== +m[4] || d.getMinutes() !== +m[5] || d.getSeconds() !== +(m[6] || 0)))) return NaN;
+    return d.getTime();
+}
+
+function _logRange(prefix) {
+    var from = _logDateMs(_logValue(prefix + 'From'), false);
+    var to = _logDateMs(_logValue(prefix + 'To'), true);
+    return { from: from, to: to, valid: !isNaN(from) && !isNaN(to) && (from === null || to === null || from <= to) };
+}
+
+function _logRequestKey(kind) {
+    if (kind === 'device') return JSON.stringify([_logValue('logDeviceFilter'), _logValue('logLevelFilter'), _logValue('logModuleFilter'), _logValue('logQuery'), _logValue('logFrom'), _logValue('logTo')]);
+    return JSON.stringify([_logValue('opTargetFilter'), _logValue('opActionFilter'), _logValue('opLimit'), _logValue('opSearch'), _logValue('opFrom'), _logValue('opTo')]);
+}
+
+function _logUrl(kind, limit, offset) {
+    var range = _logRange(kind === 'device' ? 'log' : 'op');
+    var parts = kind === 'device'
+        ? ['device_id=' + encodeURIComponent(_logValue('logDeviceFilter')), 'level=' + encodeURIComponent(_logValue('logLevelFilter')), 'module=' + encodeURIComponent(_logValue('logModuleFilter')), 'q=' + encodeURIComponent(_logValue('logQuery'))]
+        : ['target=' + encodeURIComponent(_logValue('opTargetFilter') || 'all'), 'action=' + encodeURIComponent(_logValue('opActionFilter') || 'all'), 'limit=' + encodeURIComponent(limit), 'q=' + encodeURIComponent(_logValue('opSearch'))];
+    if (range.from !== null) parts.push('from=' + range.from);
+    if (range.to !== null) parts.push('to=' + range.to);
+    parts.push('offset=' + offset);
+    if (kind === 'device') parts.unshift('limit=' + limit);
+    return '/api/' + (kind === 'device' ? 'device_logs' : 'logs') + '?' + parts.join('&');
+}
+
+function _parseDeviceMessage(msg) {
+    var text = String(msg || '');
+    var m = /^(ERROR|WARN|INFO|DEBUG)\s+(\S+)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(text);
+    if (!m) return { module: '', action: '', message: text };
+    return { module: m[2], action: m[3], message: m[4] || '' };
+}
+
+function _logTimestamp(log) {
+    var raw = log && log.log_time;
+    var d = raw ? new Date(Number(raw)) : null;
+    if ((!d || isNaN(d.getTime())) && log && log.created_at) d = _opDate(log.created_at);
+    return d && !isNaN(d.getTime()) ? d.toLocaleString() : String((log && (log.log_time || log.created_at)) || '');
+}
+
+function _mergeLogRows(oldRows, newRows, newestFirst) {
+    var map = new Map();
+    (newestFirst ? newRows.concat(oldRows) : oldRows.concat(newRows)).forEach(function(row) {
+        if (row && row.id != null) map.set(String(row.id), row);
+    });
+    return Array.from(map.values()).sort(function(a, b) { return (Number(b.id) || 0) - (Number(a.id) || 0); });
+}
+
+function _renderDeviceLogs() {
     var container = document.getElementById('logList');
     if (!container) return;
-    if (!keepScroll) container.innerHTML = '<div style="padding:30px;text-align:center;color:#666">加载中...</div>';
-
-    var sel = document.getElementById('logDeviceFilter');
-    if (sel && sel.options.length <= 1) {
-        if (s.ds && s.ds.length) {
-            s.ds.forEach(function(d) {
-                var opt = document.createElement('option');
-                opt.value = d.id;
-                opt.textContent = d.id.substring(0, 16) + '...';
-                sel.appendChild(opt);
-            });
-        }
-    }
-
-    var deviceId = sel ? sel.value : '';
-    var levelFilter = document.getElementById('logLevelFilter') ? document.getElementById('logLevelFilter').value : '';
-    // level 服务端过滤：稀疏级别（如 ERROR）不会被 200 条窗口稀释成空列表
-    var url = '/api/device_logs?limit=200' + (deviceId ? '&device_id=' + encodeURIComponent(deviceId) : '') + (levelFilter ? '&level=' + encodeURIComponent(levelFilter) : '');
-    // 自动刷新时记住滚动位置：整块 innerHTML 一换，浏览器就把 scrollTop 归零了
-    var keepTop = keepScroll ? container.scrollTop : 0;
-    try {
-        var logs = asList(await apiGet(url));
-        if (logs.length === 0) {
-            container.innerHTML = '<div class="empty">这个筛选下还没有日志。设备联网并开启上报后才会往这里写。</div>';
-            return;
-        }
-
-        // 日志统计
-        var stats = { error: 0, warn: 0, info: 0, debug: 0, total: logs.length };
-        logs.forEach(function(log) {
-            var lvl = (log.level || 'info').toLowerCase();
-            if (stats[lvl] !== undefined) stats[lvl]++;
-        });
-
-        var h = '<div class="log-stats">';
-        h += '<span>共 ' + logs.length + ' 条</span>';
-        h += '<span style="color:#f44336">ERROR ' + stats.error + '</span>';
-        h += '<span style="color:#ff9800">WARN ' + stats.warn + '</span>';
-        h += '<span>INFO ' + stats.info + '</span>';
-        h += '<span style="color:#4caf50">DEBUG ' + stats.debug + '</span>';
-        h += '</div>';
-
-        logs.forEach(function(log) {
+    var rows = s.deviceLogs || [];
+    if (!rows.length) {
+        container.innerHTML = '<div class="empty">这个筛选下还没有日志。设备联网并开启上报后才会往这里写。</div>';
+    } else {
+        var h = '';
+        rows.forEach(function(log) {
             var tid = log.device_id || '';
             var shortId = tid.substring(0, 12) + (tid.length > 12 ? '...' : '');
-            var time = log.log_time ? new Date(parseInt(log.log_time)).toLocaleTimeString() : (log.created_at || '');
-            var lvl = (log.level || 'info').toLowerCase();
-
-            // 级别筛选
-            if (levelFilter && lvl !== levelFilter) return;
-
-            // 解析结构化消息: 时间戳 级别 模块 动作 消息
-            var msg = log.message || '';
-            var parts = msg.split(' ');
-            var module = '', action = '', message = msg;
-            if (parts.length >= 4) {
-                // 新格式: 级别 模块 动作 消息 (时间戳已被提取)
-                module = parts[1] || '';
-                action = parts[2] || '';
-                message = parts.slice(3).join(' ');
-            }
-
-            // 级别颜色
+            var lvl = String(log.level || 'info').toLowerCase();
+            var parsed = _parseDeviceMessage(log.message);
             var lvlColor = lvl === 'error' ? '#f44336' : (lvl === 'warn' ? '#ff9800' : (lvl === 'debug' ? '#4caf50' : '#888'));
             var lvlBg = lvl === 'error' ? 'rgba(244,67,54,0.1)' : (lvl === 'warn' ? 'rgba(255,152,0,0.1)' : 'transparent');
-
             h += '<div class="log-row" style="background:' + lvlBg + ';border-left:3px solid ' + lvlColor + '">';
-            h += '<span class="lg-time">' + esc(time) + '</span>';
+            h += '<span class="lg-time">' + esc(_logTimestamp(log)) + '</span>';
             h += '<span class="lg-id" title="' + escA(tid) + '">' + esc(shortId) + '</span>';
             h += '<span class="lg-lvl" style="color:' + lvlColor + '">[' + esc(lvl.toUpperCase()) + ']</span>';
-            if (module) h += '<span class="lg-mod">' + esc(module) + '</span>';
-            if (action) h += '<span class="lg-act">' + esc(action) + '</span>';
-            h += '<span class="lg-msg">' + esc(message) + '</span>';
-            h += '</div>';
+            if (parsed.module) h += '<span class="lg-mod">' + esc(parsed.module) + '</span>';
+            if (parsed.action) h += '<span class="lg-act">' + esc(parsed.action) + '</span>';
+            h += '<span class="lg-msg">' + esc(parsed.message) + '</span></div>';
         });
         container.innerHTML = h;
+    }
+    var wrap = document.getElementById('logMoreWrap');
+    if (wrap) wrap.style.display = rows.length < Number(s.deviceLogTotal || 0) ? 'flex' : 'none';
+}
+
+async function loadDeviceLogs(append, background) {
+    var container = document.getElementById('logList');
+    if (!container) return;
+    var key = _logRequestKey('device');
+    if ((append || background) && key !== s._logKey) return;
+    var range = _logRange('log');
+    if (!range.valid) { container.innerHTML = '<div class="empty">时间范围无效，请检查日期时间（开始不能晚于结束）。</div>'; return; }
+    var seq = ++s._logSeq;
+    var offset = append ? (s.deviceLogs || []).length : 0;
+    var keepTop = (append || background) ? container.scrollTop : 0;
+    var moreBtn = document.getElementById('logMoreBtn');
+    if (moreBtn) moreBtn.disabled = true;
+    if (!append && !background) container.innerHTML = '<div style="padding:30px;text-align:center;color:#666">加载中...</div>';
+    try {
+        var data = await apiGet(_logUrl('device', 200, offset));
+        if (seq !== s._logSeq || s.p !== 'logs' || (key !== s._logKey && !(offset === 0 && !append && !background))) return;
+        var fresh = asList(data && data.logs);
+        s.deviceLogs = _mergeLogRows(append || background ? (s.deviceLogs || []) : [], fresh, background);
+        s.deviceLogTotal = Number(data && data.total || 0);
+        s._logKey = key;
+        var stats = document.getElementById('logStats');
+        if (stats) {
+            var levels = (data && data.levels) || {};
+            stats.innerHTML = '<span>共 ' + s.deviceLogTotal + ' 条（已加载 ' + s.deviceLogs.length + '）</span>'
+                + '<span style="color:#f44336">ERROR ' + Number(levels.error || 0) + '</span>'
+                + '<span style="color:#ff9800">WARN ' + Number(levels.warn || 0) + '</span>'
+                + '<span style="color:#4caf50">INFO ' + Number(levels.info || 0) + '</span>'
+                + '<span style="color:#888">DEBUG ' + Number(levels.debug || 0) + '</span>';
+        }
+        var devSel = document.getElementById('logDeviceFilter');
+        if (devSel && data && asList(data.devices).length) {
+            var selectedDev = devSel.value;
+            var ids = asList(data.devices).map(function(x) { return typeof x === 'string' ? x : x && x.device_id; }).filter(Boolean);
+            if (selectedDev && ids.indexOf(selectedDev) < 0) ids.push(selectedDev);
+            devSel.innerHTML = '<option value="">全部设备</option>' + ids.map(function(id) { return '<option value="' + escA(id) + '">' + esc(id.length > 24 ? id.substring(0, 24) + '…' : id) + '</option>'; }).join('');
+            devSel.value = selectedDev;
+        }
+        var mod = document.getElementById('logModuleFilter');
+        if (mod) {
+            var selected = mod.value;
+            var names = asList(data && data.modules).map(function(x) { return x && x.name; }).filter(Boolean);
+            if (selected && names.indexOf(selected) < 0) names.push(selected);
+            mod.innerHTML = '<option value="">全部模块</option>' + names.map(function(name) { return '<option value="' + escA(name) + '">' + esc(name) + '</option>'; }).join('');
+            mod.value = selected;
+        }
+        _renderDeviceLogs();
         container.scrollTop = keepTop;
     } catch(e) {
-        // 自动刷新的一次抖动不该把正在看的那屏日志换成报错页；
-        // 手工加载/切筛选时才需要明确告诉他读不到
+        if (seq !== s._logSeq || s.p !== 'logs') return;
         console.error('日志加载失败:', e.message);
-        if (!keepScroll) container.innerHTML = '<div style="padding:20px;color:#f44336">加载失败: ' + esc(e.message) + '</div>';
+        if (!append && !background) container.innerHTML = '<div style="padding:20px;color:#f44336">加载失败: ' + esc(e.message) + '</div>';
+    } finally {
+        if (seq === s._logSeq && moreBtn) moreBtn.disabled = false;
     }
 }
 
@@ -8033,8 +8121,7 @@ function toggleLogAutoRefresh() {
     if (!cb) return;
     if (cb.checked) {
         if (s.logAutoRefreshTimer) clearInterval(s.logAutoRefreshTimer);
-        // 自动刷新带 keepScroll：否则每 5 秒把滚动条弹回顶部，人根本读不完一条长日志
-        s.logAutoRefreshTimer = setInterval(function() { loadDeviceLogs(true); }, 5000);
+        s.logAutoRefreshTimer = setInterval(function() { loadDeviceLogs(false, true); }, 5000);
     } else {
         if (s.logAutoRefreshTimer) { clearInterval(s.logAutoRefreshTimer); s.logAutoRefreshTimer = null; }
     }
@@ -8094,52 +8181,123 @@ function _opSummary(d) {
     return bits.length ? bits.join(' · ') : '—';
 }
 
-async function loadOpLogs(keepScroll) {
+function _csvCell(value) {
+    var text = String(value == null ? '' : value);
+    if (/^[=+\-@]/.test(text)) text = "'" + text;
+    return '"' + text.replace(/"/g, '""') + '"';
+}
+
+function exportLogs(kind) {
+    var rows = kind === 'device' ? (s.deviceLogs || []) : (s.opLogs || []);
+    if (!rows.length) { alert('当前没有可导出的记录'); return; }
+    var lines;
+    if (kind === 'device') {
+        lines = [['时间', '设备ID', '级别', '模块', '动作', '内容']];
+        rows.forEach(function(r) {
+            var p = _parseDeviceMessage(r.message);
+            lines.push([_logTimestamp(r), r.device_id, r.level, p.module, p.action, p.message]);
+        });
+    } else {
+        lines = [['时间', '动作', '对象', '详情']];
+        rows.forEach(function(r) { lines.push([r.created_at, r.action, r.target, r.details]); });
+    }
+    var csv = '\ufeff' + lines.map(function(row) { return row.map(_csvCell).join(','); }).join('\r\n');
+    var url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    var a = document.createElement('a');
+    a.href = url;
+    var now = new Date();
+    var stamp = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+    a.download = 'xvj-' + (kind === 'device' ? 'device-logs' : 'operations') + '-' + stamp + '.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+}
+
+async function loadOpFacets() {
+    if (s._opFacetsLoaded) return;
+    try {
+        var data = await apiGet('/api/logs/facets');
+        [['opActionFilter', data && data.actions], ['opTargetFilter', data && data.targets]].forEach(function(pair) {
+            var sel = document.getElementById(pair[0]);
+            if (!sel) return;
+            var selected = sel.value;
+            var vals = asList(pair[1]).filter(Boolean);
+            Array.from(sel.options).forEach(function(opt) { if (opt.value && opt.value !== 'all' && vals.indexOf(opt.value) < 0) vals.push(opt.value); });
+            var first = sel.options[0] ? sel.options[0].outerHTML : '<option value="all">全部</option>';
+            sel.innerHTML = first + vals.sort().map(function(v) { return '<option value="' + escA(v) + '">' + esc(v) + '</option>'; }).join('');
+            sel.value = selected;
+        });
+        s._opFacetsLoaded = true;
+    } catch (e) { console.error('操作筛选项加载失败:', e.message); }
+}
+
+function _renderOpLogs() {
     var container = document.getElementById('opList');
     if (!container) return;
-    var keepTop = container.scrollTop;
-    if (!keepScroll) container.innerHTML = '<div style="padding:30px;text-align:center;color:#666">加载中...</div>';
-    var v = function(id) { var el = document.getElementById(id); return el ? String(el.value) : ''; };
-    var q = v('opSearch').trim();
-    var url = '/api/logs?limit=' + encodeURIComponent(v('opLimit') || '50')
-        + '&target=' + encodeURIComponent(v('opTargetFilter') || 'all')
-        + '&action=' + encodeURIComponent(v('opActionFilter') || 'all')
-        + (q ? '&q=' + encodeURIComponent(q) : '');
-    var rows;
-    try {
-        rows = asList(await apiGet(url));
-    } catch (e) {
-        // 自动刷新失败时保留屏幕上的旧列表，只 console.error：否则每 8 秒把正在读的内容抹成一行红字
-        if (keepScroll) { console.error('操作记录刷新失败:', e.message); return; }
-        container.innerHTML = '<div style="padding:30px;text-align:center;color:#e94560">读取失败：' + esc(e.message) + '</div>';
-        return;
-    }
-    var note = document.getElementById('opNote');
-    if (note) note.innerText = '共 ' + rows.length + ' 条（服务端保留 30 天，心跳类事件不写入本表）';
+    var rows = s.opLogs || [];
     if (!rows.length) { container.innerHTML = '<div class="empty">没有匹配的记录</div>'; return; }
-    s.opLogs = rows;
     var h = '';
-    rows.forEach(function(r, i) {
+    rows.forEach(function(r) {
         var d = {};
         try { d = r.details ? JSON.parse(r.details) : {}; } catch (e) { d = { _raw: String(r.details) }; }
         var dt = _opDate(r.created_at);
+        var id = String(r.id);
+        var open = !!s._opOpen[id];
         h += '<div class="op-row">'
             + '<span class="op-time"' + (dt ? ' title="' + escA(dt.toLocaleString()) + '"' : '') + '>' + esc(timeAgo(r.created_at)) + '</span>'
             + '<span class="op-act' + _opTone(r.action) + '">' + esc(r.action || '-') + '</span>'
             + '<span class="op-tgt">' + esc(r.target || '-') + '</span>'
             + '<span class="op-sum">' + esc(_opSummary(d)) + '</span>'
-            + '<span class="op-exp" onclick="toggleOpDetail(' + i + ')">详情</span>'
-            + '</div>';
-        // details 原文（美化后）单独一行；整段走 esc()，里面可能是设备上报的任意字符串
-        h += '<pre class="op-detail" id="opd' + i + '" style="display:none">' + esc(JSON.stringify(d, null, 2)) + '</pre>';
+            + '<span class="op-exp" data-id="' + escA(id) + '" onclick="toggleOpDetail(this)">详情</span></div>';
+        h += '<pre class="op-detail" id="opd' + escA(id) + '" style="display:' + (open ? 'block' : 'none') + '">' + esc(JSON.stringify(d, null, 2)) + '</pre>';
     });
     container.innerHTML = h;
-    if (keepScroll) container.scrollTop = keepTop;
 }
 
-function toggleOpDetail(i) {
-    var el = document.getElementById('opd' + i);
-    if (el) el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+async function loadOpLogs(append, background) {
+    var container = document.getElementById('opList');
+    if (!container) return;
+    var key = _logRequestKey('op');
+    if ((append || background) && key !== s._opLogKey) return;
+    var range = _logRange('op');
+    if (!range.valid) { container.innerHTML = '<div class="empty">时间范围无效，请检查日期时间（开始不能晚于结束）。</div>'; return; }
+    var seq = ++s._opLogSeq;
+    var offset = append ? (s.opLogs || []).length : 0;
+    var limit = Number(_logValue('opLimit')) || 50;
+    var keepTop = (append || background) ? container.scrollTop : 0;
+    var moreBtn = document.getElementById('opMoreBtn');
+    if (moreBtn) moreBtn.disabled = true;
+    if (!append && !background) container.innerHTML = '<div style="padding:30px;text-align:center;color:#666">加载中...</div>';
+    loadOpFacets();
+    try {
+        var data = await apiGet(_logUrl('op', limit, offset));
+        if (seq !== s._opLogSeq || s.p !== 'operations' || (key !== s._opLogKey && !(offset === 0 && !append && !background))) return;
+        var fresh = asList(data && data.logs);
+        s.opLogs = _mergeLogRows(append || background ? (s.opLogs || []) : [], fresh, background);
+        s._opLogKey = key;
+        var note = document.getElementById('opNote');
+        if (note) note.innerText = '共 ' + Number(data && data.total || 0) + ' 条（已加载 ' + s.opLogs.length + '，服务端保留 30 天，心跳类事件不写入本表）';
+        _renderOpLogs();
+        var wrap = document.getElementById('opMoreWrap');
+        if (wrap) wrap.style.display = s.opLogs.length < Number(data && data.total || 0) ? 'flex' : 'none';
+        container.scrollTop = keepTop;
+    } catch (e) {
+        if (seq !== s._opLogSeq || s.p !== 'operations') return;
+        console.error('操作记录刷新失败:', e.message);
+        if (!append && !background) container.innerHTML = '<div style="padding:30px;text-align:center;color:#e94560">读取失败：' + esc(e.message) + '</div>';
+    } finally {
+        if (seq === s._opLogSeq && moreBtn) moreBtn.disabled = false;
+    }
+}
+
+function toggleOpDetail(btn) {
+    var id = btn && btn.getAttribute ? btn.getAttribute('data-id') : '';
+    var el = document.getElementById('opd' + id);
+    if (!el) return;
+    var open = el.style.display === 'none';
+    el.style.display = open ? 'block' : 'none';
+    s._opOpen[id] = open;
 }
 
 function toggleOpAutoRefresh() {
@@ -8147,7 +8305,7 @@ function toggleOpAutoRefresh() {
     if (!cb) return;
     if (cb.checked) {
         if (s.opAutoRefreshTimer) clearInterval(s.opAutoRefreshTimer);
-        s.opAutoRefreshTimer = setInterval(function() { loadOpLogs(true); }, 8000);
+        s.opAutoRefreshTimer = setInterval(function() { loadOpLogs(false, true); }, 8000);
     } else {
         if (s.opAutoRefreshTimer) { clearInterval(s.opAutoRefreshTimer); s.opAutoRefreshTimer = null; }
     }
