@@ -909,7 +909,7 @@ PAD --POST /api/pad/heartbeat (Bearer token)--> {room, device}，同时刷新 la
 
 **接入状态（2026-11-28）**：PAD 端已实现配对界面、15s 报到与 `CloudLink` 动作链；本地有 token 即进控制台，心跳失败只打灰「云端」标记，只有 401 `PAD_REVOKED` / 409 `PAD_ROOM_GONE` 才清凭据退回配对。执行链为 `POST /api/pad/command → MQTT → 设备 ack`，不再是本地演算。盒子侧 PAD 名单登记与局域网直连仍待做。
 
-**部署边界**：PAD `COLOR` 0..6 整数校验已本地提交 `cd546f0`，**尚未部署**；线上服务此时仍会拒绝 COLOR。PAD 最新 CI #13（`2fb46ea`）与盒子端 CI #376（`3c076fa`）均已成功，但未装机。
+**部署边界**：PAD `COLOR` 0..6 整数校验已实现；是否已部署、最新 CI 与装机状态统一看工作区 [自动状态台账](../../STATUS.md)，本文不复制易变状态。
 
 ---
 
