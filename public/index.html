@@ -143,6 +143,7 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .progress-text{font-size:var(--fs-meta);color:#888;margin-top:5px}
 /* Phase2: 多窗口配置编辑器 */
 .win-editor-wrap{display:flex;gap:16px;margin-top:10px;height:calc(100vh - var(--editor-inset));min-height:400px}
+.win-editor-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
 .win-canvas-area{flex:1;background:#1a1a1a;border:1px solid #333;border-radius:8px;position:relative;overflow:hidden;min-width:0}
 .win-canvas{position:absolute;top:0;left:0;width:100%;height:100%}
 .win-device-frame{position:absolute;border:2px solid #444;border-radius:2px;background:rgba(255,255,255,0.03);box-sizing:border-box}
@@ -241,6 +242,15 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .win-action-btn:disabled{opacity:.46;cursor:not-allowed}
 .win-action-btn.win-action-wide{grid-column:1/-1;background:transparent;border-style:dashed;color:hsl(var(--win-action-muted))}
 .win-action-btn.win-action-wide:hover:not(:disabled){color:hsl(var(--win-action-accent));border-color:hsl(var(--win-action-accent));background:hsl(var(--win-action-accent)/.08)}
+.win-actions-horizontal{display:flex;align-items:stretch;flex-wrap:wrap}
+.win-actions-horizontal .win-actions-status{flex:0 0 136px;flex-direction:column;align-items:flex-start;justify-content:center;gap:2px;border-bottom:0;border-right:1px solid hsl(var(--win-action-border))}
+.win-actions-horizontal .win-history-grid{display:flex;align-items:center;gap:4px;padding:8px}
+.win-actions-horizontal .win-action-group{display:flex;align-items:center;gap:7px;padding:8px 10px;border-top:0;border-left:1px solid hsl(var(--win-action-border))}
+.win-actions-horizontal .win-action-label{margin:0;white-space:nowrap}
+.win-actions-horizontal .win-action-grid{display:flex;gap:4px;padding:0}
+.win-actions-horizontal .win-action-btn{width:auto;min-width:48px}
+.win-actions-horizontal .win-action-btn.win-action-wide{min-width:72px}
+@media(max-width:1100px){.win-actions-horizontal .win-actions-status{flex-basis:100%;flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid hsl(var(--win-action-border))}}
 @keyframes winSavePulse{0%,100%{opacity:.45}50%{opacity:1}}
 @media(prefers-reduced-motion:reduce){.win-save-state[data-state="saving"]::before{animation:none}.win-action-btn{transition:none}}
 .win-canvas-info{position:absolute;bottom:8px;left:10px;background:rgba(0,0,0,0.7);color:#888;font-size:var(--fs-micro);padding:3px 8px;border-radius:4px;pointer-events:none;z-index:10}
@@ -408,6 +418,7 @@ body.nav-off .brand-name{display:inline}
 /* 编辑器与取景画板改上下堆叠：固定宽的侧栏在窄视口里会把画布挤没（实测 406px 视口下画布只剩 120px） */
 @media(max-width:860px){
 .win-editor-wrap,.crop-wrap{flex-direction:column;height:auto;min-height:0}
+.win-editor-main{width:100%}
 .win-canvas-area{width:100%;height:44vh;min-height:240px;flex:none}
 .crop-stage{width:100%;height:58vh;min-height:300px;flex:none}
 .win-sidebar,.crop-side{width:auto;flex:none;max-height:none}
@@ -5369,7 +5380,7 @@ function renderWinEditorFull() {
     var _dz = _designOf(cfg);   // 画布那把尺 = 这间房 config.output 里那把（没设回落到 1920×1080 设计稿）
     var deviceW = _dz.w, deviceH = _dz.h;
     var selWinId = s._selWin ? s._selWin.id : null;
-    var h = '<div class="win-editor-wrap">';
+    var h = '<div class="win-editor-wrap"><div class="win-editor-main">';
     h += '<div class="win-canvas-area" id="winCanvasArea">';
     h += '<div class="win-canvas" id="winCanvas"></div>';
     h += '<div class="win-device-frame" id="winDeviceFrame"></div>';
@@ -5379,41 +5390,41 @@ function renderWinEditorFull() {
     h += '<div class="win-canvas-info" id="winCanvasInfo">' + deviceW + ' × ' + deviceH + '</div>';
     h += _designToolsHtml();
     h += '</div>';
-    h += '<div class="win-sidebar">';
+    var sidebarHtml = '<div class="win-sidebar">';
     // 双卡：素材窗（第一幕/第二幕/存量测试背景）与点歌窗（HDMI）分开管理。
     // 只是列表的归类与「+ 添加」的默认类型，窗口仍同住本幕的 windows 数组、共用一块画布。
     var winTab = s._winTab === 'video' ? 'video' : 'material';
     var listWins = wins.filter(function(w) { return _winKind(w) === winTab; });
-    h += '<div class="win-list"><div class="win-list-header"><div class="win-tabs">'
+    sidebarHtml += '<div class="win-list"><div class="win-list-header"><div class="win-tabs">'
         + '<button class="win-tab' + (winTab === 'material' ? ' active' : '') + '" onclick="setWinTab(\'material\')">素材窗</button>'
         + '<button class="win-tab' + (winTab === 'video' ? ' active' : '') + '" onclick="setWinTab(\'video\')">点歌窗</button>'
         + '</div><button class="btn btn-primary btn-sm" title="' + (winTab === 'video' ? '新建一个点歌窗，名称自动接着编号' : '新建一个素材窗，名称自动接着编号') + '" onclick="addWin()">+ 添加</button></div><div class="win-list-body" id="winListBody">';
-    if (listWins.length === 0) { h += '<div style="color:#555;font-size:var(--fs-micro);text-align:center;padding:20px 0">' + (winTab === 'video' ? '暂无点歌窗' : '暂无素材窗') + '</div>'; }
-    else { listWins.forEach(function(w) { var cls = w.id === selWinId ? 'active' : ''; h += '<div class="win-item ' + cls + '" onclick="event.stopPropagation();selWin(\'' + escJsA(w.id) + '\')"><span class="win-item-name">' + esc(w.name||w.id) + '</span>'
+    if (listWins.length === 0) { sidebarHtml += '<div style="color:#555;font-size:var(--fs-micro);text-align:center;padding:20px 0">' + (winTab === 'video' ? '暂无点歌窗' : '暂无素材窗') + '</div>'; }
+    else { listWins.forEach(function(w) { var cls = w.id === selWinId ? 'active' : ''; sidebarHtml += '<div class="win-item ' + cls + '" onclick="event.stopPropagation();selWin(\'' + escJsA(w.id) + '\')"><span class="win-item-name">' + esc(w.name||w.id) + '</span>'
         // 点歌窗在名字右侧标出归属模式，列表里不点进去也能分清三套配置
         + (winTab === 'video' ? '<span class="win-item-mode" title="归属模式' + _winHdmiMode(w) + '：播放设置「点歌屏模式」选模式' + _winHdmiMode(w) + '时屏上才出这扇窗">模式' + _winHdmiMode(w) + '</span>' : '')
         + '<button class="win-item-del" title="删除这个窗口" onclick="delWin(event,\'' + escJsA(w.id) + '\')">×</button></div>'; }); }
-    h += '</div></div>';
+    sidebarHtml += '</div></div>';
     var _saveText = s._winSaveState === 'saving' ? '保存中…' : (s._winSaveState === 'error' ? '保存失败 · 点保存重试' : (s._winSaveState === 'saved' ? '已保存' : '无未保存改动'));
     var hasSel = !!(s._selWin && wins.some(function(w) { return w.id === s._selWin.id; }));
     var _ab = function(label, handler, disabled, title, wide) {
         return '<button type="button" class="win-action-btn' + (wide ? ' win-action-wide' : '') + '" onclick="' + handler + '" title="' + escA(title || label) + '"' + (disabled ? ' disabled' : '') + '>' + esc(label) + '</button>';
     };
-    h += '<section class="win-actions" aria-label="窗口编辑操作">';
-    h += '<div class="win-actions-status"><span id="winSaveState" class="win-save-state" aria-live="polite" data-state="' + escA(s._winSaveState) + '">' + esc(_saveText) + '</span><span class="win-actions-hint">' + (hasSel ? '已选 1 个窗口' : '未选窗口') + '</span></div>';
-    h += '<div class="win-action-grid win-history-grid">'
+    var actionsHtml = '<section class="win-actions win-actions-horizontal" aria-label="窗口编辑操作">';
+    actionsHtml += '<div class="win-actions-status"><span id="winSaveState" class="win-save-state" aria-live="polite" data-state="' + escA(s._winSaveState) + '">' + esc(_saveText) + '</span><span class="win-actions-hint">' + (hasSel ? '已选 1 个窗口' : '未选窗口') + '</span></div>';
+    actionsHtml += '<div class="win-action-grid win-history-grid">'
         + _ab('撤销', 'undoWin()', !_winUndo.length, '撤销 Ctrl+Z')
         + _ab('重做', 'redoWin()', !_winRedo.length, '重做 Ctrl+Y')
         + _ab('复制', 'copyWin()', !hasSel, '复制选中窗口 Ctrl+C')
         + _ab('粘贴', 'pasteWin()', !s._winClipboard, '粘贴 Ctrl+V')
         + '</div>';
-    h += '<div class="win-action-group"><div class="win-action-label">层级</div><div class="win-action-grid">'
+    actionsHtml += '<div class="win-action-group"><div class="win-action-label">层级</div><div class="win-action-grid">'
         + _ab('置底', '_winLayer(\'bottom\')', !hasSel, '移到最底层')
         + _ab('下移', '_winLayer(\'down\')', !hasSel, '向下移动一层')
         + _ab('上移', '_winLayer(\'up\')', !hasSel, '向上移动一层')
         + _ab('置顶', '_winLayer(\'top\')', !hasSel, '移到最顶层')
         + '</div></div>';
-    h += '<div class="win-action-group"><div class="win-action-label">对齐与分布</div><div class="win-action-grid">'
+    actionsHtml += '<div class="win-action-group"><div class="win-action-label">对齐与分布</div><div class="win-action-grid">'
         + _ab('左齐', '_winAlign(\'left\')', !hasSel, '左边缘对齐')
         + _ab('水平居中', '_winAlign(\'hcenter\')', !hasSel, '在画布中水平居中')
         + _ab('右齐', '_winAlign(\'right\')', !hasSel, '右边缘对齐')
@@ -5422,6 +5433,7 @@ function renderWinEditorFull() {
         + _ab('底齐', '_winAlign(\'bottom\')', !hasSel, '下边缘对齐')
         + _ab('水平等距', '_winDistribute()', wins.length < 3, '三个及以上窗口水平等距排列', true)
         + '</div></div></section>';
+    h += actionsHtml + '</div>' + sidebarHtml;
     h += '<div class="win-prop-panel" id="winPropPanel"><div class="win-prop-title">属性</div>';
     if (s._selWin) {
         var w = s._selWin, ct = w.content || {};
