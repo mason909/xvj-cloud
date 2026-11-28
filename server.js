@@ -1994,8 +1994,8 @@ function withTransaction(work, done) {
     conn.beginTransaction((beginErr) => {
       if (beginErr) return finish(beginErr);
       Promise.resolve().then(() => work(conn)).then(
-        result => conn.commit(commitErr => finish(commitErr, result)),
-        workErr => conn.rollback(() => finish(workErr))
+        result => { conn.commit(commitErr => finish(commitErr, result)); },
+        workErr => { conn.rollback(() => finish(workErr)); }
       );
     });
   });
