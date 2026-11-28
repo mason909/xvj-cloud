@@ -48,7 +48,7 @@ function mkEnv(tabs) {
       querySelectorAll: function(sel) { return sel === '#df .tab[data-room]' ? env.tabs : []; },
       createElement: function() { return { className: '', parentNode: null }; }
     },
-    s: {},
+    s: { p: 'devices' },
     apiGet: async function() {
       if (rejectNext) { rejectNext = false; throw new Error('network'); }
       return devices;

@@ -1201,6 +1201,10 @@ function sp(p, force) {
         var ocb = document.getElementById('opAutoRefresh');
         if (ocb) ocb.checked = false;
     }
+    if (p !== 'devices') {
+        _padStopPoll();
+        if (s._roomDotTimer) { clearInterval(s._roomDotTimer); s._roomDotTimer = null; }
+    }
     if (p === 'materials') {
         // 切换到素材管理页时，清除设备相关的状态
         s.df = null;
@@ -1261,7 +1265,6 @@ async function lm() {
         return;
     }
     var callId = Date.now() + '_' + (s._lmCallCounter = (s._lmCallCounter || 0) + 1);
-    var startFolder = s.f; // 记录开始时的文件夹
     s.loadingMaterials = true;
     s._lastLmCallId = callId;
     try {
@@ -1276,8 +1279,8 @@ async function lm() {
         s.fs = ['01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30'];
         // 不重置 s.f，保持用户当前选择的文件夹
         rf();
-        // 只有最新调用才渲染
-        if (callId === s._lastLmCallId && s.f === startFolder) {
+        // 只有最新调用才渲染；文件夹始终取当前值，加载中切格也不能停在旧数据
+        if (callId === s._lastLmCallId) {
             rm();
             // 初始显示文件夹信息
             var note = s.folders && s.folders[s.f] || '';
@@ -1293,7 +1296,7 @@ async function lm() {
         if (ni) ni.innerText = '素材读取失败: ' + error.message;
     } finally {
         s.loadingMaterials = false;
-        if (callId === s._lastLmCallId && s.f === startFolder) {
+        if (callId === s._lastLmCallId) {
             rm();
         }
     }
@@ -1933,11 +1936,19 @@ async function unbindRoom(id) {
 // ==================== 房间管理 ====================
 
 // 【F-06】 房间列表刷新 // async function lr()
+var _lrSeq = 0;
 async function lr() {
     if (!s.df) return;
+    var store = s.df;
+    var seq = ++_lrSeq;
     try {
-        s.rooms = asList(await apiGet('/api/rooms?store=' + encodeURIComponent(s.df)));
-    } catch (e) { console.error('lr() 读取失败:', e.message); return; }
+        var rooms = asList(await apiGet('/api/rooms?store=' + encodeURIComponent(store)));
+        if (seq !== _lrSeq || store !== s.df) return;
+        s.rooms = rooms;
+    } catch (e) {
+        if (seq === _lrSeq && store === s.df) console.error('lr() 读取失败:', e.message);
+        return;
+    }
     // 检查保存的房间ID是否在当前列表中，不在则清空
     if (s.rf && !s.rooms.some(function(x) { return x.id === s.rf; })) {
         s.rf = '';
@@ -5036,7 +5047,7 @@ function _padStopPoll() {
 function _padStartPoll() {
     _padStopPoll();
     _padPoll = setInterval(function () {
-        if (!s._padMode || !s.rf) { _padStopPoll(); return; }
+        if (s.p !== 'devices' || !s._padMode || !s.rf) { _padStopPoll(); return; }
         _padLoad(true);
     }, _padPollMs);
 }
@@ -7141,26 +7152,32 @@ async function rmRoomMat(e, mid) {
     e.stopPropagation();
     if (!s.rf) return;
     if (!confirm('从房间移除该素材?')) return;
-    var r = s.rooms.find(function(x) { return x.id === s.rf; });
+    var rid = s.rf;
+    var folder = s.f;
+    var scene = s._curScene || 'A';
+    var r = s.rooms.find(function(x) { return x.id === rid; });
+    var mat = s.pm ? s.pm.find(function(x) { return x.id === mid; }) : null;
+    if (!mat) mat = s.ms ? s.ms.find(function(x) { return x.id === mid; }) : null;
+    var ok = false;
     // 通知设备立即删除本地素材文件 + 清单对账（必须等完成再刷新UI）
     try {
-        var delR = await fetch('/api/rooms/' + s.rf + '/materials/' + mid + '?folder=' + s.f + '&scene=' + (s._curScene || 'A'), { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
+        var delR = await fetch('/api/rooms/' + encodeURIComponent(rid) + '/materials/' + encodeURIComponent(mid) + '?folder=' + encodeURIComponent(folder) + '&scene=' + encodeURIComponent(scene), { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
         var delD = await delR.json();
-        if (delD.success) {
+        ok = !!(delD && delD.success);
+        if (ok) {
             setMc('<div style="padding:30px;text-align:center;color:#4caf50">✅ 删除指令已发送（' + (delD.sent||0) + '台设备收到），设备将自动同步</div>');
         } else {
-            setMc('<div style="padding:30px;text-align:center;color:#f44336">❌ 删除失败: ' + esc(delD.error||'') + '</div>');
+            setMc('<div style="padding:30px;text-align:center;color:#f44336">❌ 删除失败: ' + esc((delD && delD.error)||'') + '</div>');
         }
     } catch(e) {
         setMc('<div style="padding:30px;text-align:center;color:#f44336">❌ 删除请求失败: ' + esc(e.message) + '</div>');
     }
     autoCloseModal(2000);
     lr();
-    var mat = s.pm ? s.pm.find(function(x) { return x.id === mid; }) : null;
-    if (!mat) mat = s.ms ? s.ms.find(function(x) { return x.id === mid; }) : null;
+    if (!ok) return;
     logAction('room_remove', 'room', {
-        room_id: s.rf, room_name: r.name, store_name: r.store_name || r.store,
-        folder: s.f, material_id: mid, material_name: mat ? (mat.filename || mat.name) : mid
+        room_id: rid, room_name: r ? r.name : '', store_name: r ? (r.store_name || r.store) : '',
+        folder: folder, scene: scene, material_id: mid, material_name: mat ? (mat.filename || mat.name) : mid
     });
 }
 
@@ -7298,9 +7315,11 @@ function rd() {
 // 房间 tab 右上角在线小绿点：该房任一设备在线即亮。
 // 设备状态只在 /api/devices 里（心跳刷 status），30s 一轮；只增删点、不重画 tab，避免打断点击与悬停。
 async function refreshRoomDots() {
+    if (s.p !== 'devices') return;
     var list;
     try { list = asList(await apiGet('/api/devices')); }
     catch (e) { console.error('房间在线状态读取失败:', e.message); return; }
+    if (s.p !== 'devices') return;
     var map = {};
     list.forEach(function(d) { if (d.status === 'online' && d.room_id) map[d.room_id] = true; });
     s._roomOnline = map;
@@ -7324,6 +7343,10 @@ function applyRoomDots() {
 }
 
 function sd(store) {
+    if (s.df !== store) {
+        s.rooms = [];
+        s._roomOnline = {};
+    }
     s.df = store;
     localStorage.setItem('xstore', store);
     s.rf = '';
@@ -7409,13 +7432,23 @@ function selectPushScene(scene) {
     document.getElementById('pushSceneB').classList.toggle('active', scene === 'B');
 }
 
+var _pushRoomsSeq = 0;
+function _pushRoomsCurrent(seq, store, div) {
+    var select = document.getElementById('pushStore');
+    var modal = document.getElementById('m');
+    return seq === _pushRoomsSeq && select && select.value === store &&
+        document.getElementById('pushRoomsDiv') === div && modal && modal.classList.contains('show');
+}
+
 async function loadPushRooms() {
     var store = document.getElementById('pushStore').value;
     var div = document.getElementById('pushRoomsDiv');
+    var seq = ++_pushRoomsSeq;
     if (!store) { div.innerHTML = '<p>请先选择店铺</p>'; return; }
     try {
         var r = await fetch('/api/rooms?store=' + encodeURIComponent(store));
         var rooms = await r.json();
+        if (!_pushRoomsCurrent(seq, store, div)) return;
         if (!r.ok || !Array.isArray(rooms)) { div.innerHTML = '<p>加载房间失败：' + esc((rooms && rooms.error) || ('HTTP ' + r.status)) + '</p>'; return; }
         if (rooms.length === 0) { div.innerHTML = '<p>该店铺暂无房间，请先创建房间</p>'; return; }
         // 只存弹窗自己的副本：以前这里写 s.rooms，等于把"全局房间列表"换成了"本店铺房间列表"，
@@ -7431,6 +7464,7 @@ async function loadPushRooms() {
         h += '<div style="margin-top:20px"><button class="btn btn-primary" onclick="doPushToRoom()">确认推送</button> <button class="btn" onclick="closeModal()">取消</button></div>';
         div.innerHTML = h;
     } catch(e) {
+        if (!_pushRoomsCurrent(seq, store, div)) return;
         console.error('Error loading rooms:', e);
         div.innerHTML = '<p>加载房间失败</p>';
     }

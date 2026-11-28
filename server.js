@@ -3130,17 +3130,20 @@ app.delete('/api/rooms/:roomId/materials/:materialId', (req, res) => {
           });
         }
 
-        // 写回 DB
+        // 写回 DB：只覆盖读取时那一版，避免把并发保存的新窗口/播放设置旧快照复活
         const newCfgStr = JSON.stringify(config);
         db.query(
-          'UPDATE rooms SET config = ? WHERE id = ?',
-          [newCfgStr, roomId],
-          (err3) => {
+          'UPDATE rooms SET config = ? WHERE id = ? AND config <=> ?',
+          [newCfgStr, roomId, roomRows[0].config],
+          (err3, result) => {
             // 映射没落到库里就不能再往下发删除命令、更不能回 success：
             // 那样前端以为删干净了，下次同步素材又回来（幻影素材）
             if (err3) {
               console.error('删除素材更新 room config 失败:', err3.message);
               return res.status(500).json({ error: err3.message });
+            }
+            if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && newCfgStr === roomRows[0].config))) {
+              return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试', config_rev: roomConfigRev(roomRows[0]) });
             }
             console.log('🗑 房间', roomId, curScene + ' 幕 folder', folder, '移除素材', materialId, removed ? '✓' : '(未找到)');
 
@@ -3443,18 +3446,21 @@ app.post('/api/preset/materials', (req, res) => {
         logAction('exists', 'preset_material', ex);
         return res.json({ success: true, existed: true, ...ex });
       }
-      db.query(
-        'INSERT INTO preset_materials (id, folder_id, filename, url, type, thumbnail, md5) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [id, fid, safeName, url, fileType, thumbnail || null, incomingMd5],
-        (err) => {
-          if (err) return res.status(500).json({ error: err.message });
-          logAction('create', 'preset_material', { id, folder_id: fid, filename: safeName, url });
-          // success: true —— 全仓写接口统一回 {success:true}，前端 apiCall/apiPost 就按这个判。
-          // 以前这条只回裸行，前端只能自己写 fetch + 判 res.ok（复制预设那条就是），
-          // 等于给"约定"开了个例外，下一个调用方很容易以为成功即已新建。
-          res.json({ success: true, id, folder_id: fid, filename: safeName, url, type: fileType, thumbnail: thumbnail || null, md5: incomingMd5 });
-        }
-      );
+      uniquePresetFilename(fid, safeName, (nameErr, storedName) => {
+        if (nameErr) return res.status(500).json({ error: nameErr.message });
+        db.query(
+          'INSERT INTO preset_materials (id, folder_id, filename, url, type, thumbnail, md5) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [id, fid, storedName, url, fileType, thumbnail || null, incomingMd5],
+          (err) => {
+            if (err) return res.status(500).json({ error: err.message });
+            logAction('create', 'preset_material', { id, folder_id: fid, filename: storedName, url });
+            // success: true —— 全仓写接口统一回 {success:true}，前端 apiCall/apiPost 就按这个判。
+            // 以前这条只回裸行，前端只能自己写 fetch + 判 res.ok（复制预设那条就是），
+            // 等于给"约定"开了个例外，下一个调用方很容易以为成功即已新建。
+            res.json({ success: true, id, folder_id: fid, filename: storedName, url, type: fileType, thumbnail: thumbnail || null, md5: incomingMd5 });
+          }
+        );
+      });
     });
 });
 
@@ -3580,45 +3586,49 @@ app.delete("/api/folders/:name", (req, res) => {
   if (!name || name==="default") return res.status(400).json({error:"cannot delete"});
   // 下面要 rmSync(recursive)，名字必须先过白名单：编码斜杠可以穿过 :name 路由
   if (!isSafeFolderName(name)) return res.status(400).json({error:"invalid folder name"});
-  db.query("SELECT id, url FROM materials WHERE folder=?", [name], (err, mats) => {
-    // 这里查不到就不往下删：下面紧跟 rmSync(recursive)，
-    // 按"查失败 = 没有素材"走下去会把目录删了、materials 行却留着（孤儿引用）
-    if (err) return res.status(500).json({ error: err.message });
-    const list = mats || [];
-    const ids = list.map(m => m.id);
-    const urls = list.map(m => m.url).filter(Boolean);
-    // 映射里两类 id 都可能出现：「映射预设」写 pm_* 预设 id，素材页的「推送到房间」直接把素材库 id
-    // 写进去（线上确有这种房间，见 room aaa），所以清理列表必须并上同 URL 的预设 id。
-    // 以前只传素材 id：凡经"素材推送到房间"建的映射一条都删不掉，这些房间也进不了 affected，
-    // 于是既不通知设备也不清配置，现场能继续播被删素材最多 3 分钟（等心跳对账兜回来）。
-    // 预设查失败同样停手，理由与上面materials 查询一致：少一份 id 就是一份悬空引用。
-    const killPresets = (presetIds) => {
-      const killIds = ids.concat(presetIds);
-      withTransaction(async conn => {
-        const affected = await removeMaterialIdsFromRooms(conn, killIds);
-        await queryConnection(conn, 'DELETE FROM materials WHERE folder=?', [name]);
-        if (urls.length) {
-          const ph = urls.map(() => '?').join(',');
-          await queryConnection(conn, `DELETE FROM preset_materials WHERE url IN (${ph})`, urls);
-        }
-        return affected;
-      }, (deleteErr, affected) => {
-        if (deleteErr) return res.status(500).json({ error: '删除文件夹失败: ' + deleteErr.message });
-        const warnings = [];
-        const dir = __dirname + "/public/uploads/" + name;
-        try {
-          if (require('fs').existsSync(dir)) require('fs').rmSync(dir, { recursive: true });
-        } catch (e) { warnings.push('物理目录清理失败: ' + name); }
-        affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-        logAction('delete', 'folder', { folder: name, materials: ids.length, presets: presetIds.length, rooms_notified: affected.length });
-        res.json({ success: true, removed_materials: ids.length, rooms_notified: affected.length, warnings });
-      });
-    };
-    if (urls.length === 0) return killPresets([]);
-    const ph = urls.map(() => '?').join(',');
-    db.query(`SELECT id FROM preset_materials WHERE url IN (${ph})`, urls, (err2, presets) => {
-      if (err2) return res.status(500).json({ error: err2.message });
-      killPresets((presets || []).map(p => p.id));
+  acquireFolderLock(name, release => {
+    res.once('finish', release);
+    res.once('close', release);
+    db.query("SELECT id, url FROM materials WHERE folder=?", [name], (err, mats) => {
+      // 这里查不到就不往下删：下面紧跟 rmSync(recursive)，
+      // 按"查失败 = 没有素材"走下去会把目录删了、materials 行却留着（孤儿引用）
+      if (err) return res.status(500).json({ error: err.message });
+      const list = mats || [];
+      const ids = list.map(m => m.id);
+      const urls = list.map(m => m.url).filter(Boolean);
+      // 映射里两类 id 都可能出现：「映射预设」写 pm_* 预设 id，素材页的「推送到房间」直接把素材库 id
+      // 写进去（线上确有这种房间，见 room aaa），所以清理列表必须并上同 URL 的预设 id。
+      // 以前只传素材 id：凡经"素材推送到房间"建的映射一条都删不掉，这些房间也进不了 affected，
+      // 于是既不通知设备也不清配置，现场能继续播被删素材最多 3 分钟（等心跳对账兜回来）。
+      // 预设查失败同样停手，理由与上面materials 查询一致：少一份 id 就是一份悬空引用。
+      const killPresets = (presetIds) => {
+        const killIds = ids.concat(presetIds);
+        withTransaction(async conn => {
+          const affected = await removeMaterialIdsFromRooms(conn, killIds);
+          await queryConnection(conn, 'DELETE FROM materials WHERE folder=?', [name]);
+          if (urls.length) {
+            const ph = urls.map(() => '?').join(',');
+            await queryConnection(conn, `DELETE FROM preset_materials WHERE url IN (${ph})`, urls);
+          }
+          return affected;
+        }, (deleteErr, affected) => {
+          if (deleteErr) return res.status(500).json({ error: '删除文件夹失败: ' + deleteErr.message });
+          const warnings = [];
+          const dir = __dirname + "/public/uploads/" + name;
+          try {
+            if (require('fs').existsSync(dir)) require('fs').rmSync(dir, { recursive: true });
+          } catch (e) { warnings.push('物理目录清理失败: ' + name); }
+          affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+          logAction('delete', 'folder', { folder: name, materials: ids.length, presets: presetIds.length, rooms_notified: affected.length });
+          res.json({ success: true, removed_materials: ids.length, rooms_notified: affected.length, warnings });
+        });
+      };
+      if (urls.length === 0) return killPresets([]);
+      const ph = urls.map(() => '?').join(',');
+      db.query(`SELECT id FROM preset_materials WHERE url IN (${ph})`, urls, (err2, presets) => {
+        if (err2) return res.status(500).json({ error: err2.message });
+        killPresets((presets || []).map(p => p.id));
+    });
     });
   });
 });
@@ -3776,17 +3786,16 @@ function buildSafeUploadName(originalname) {
 // 三个缓存键还只有文件名 —— 同名两条就会互相覆盖下载结果、互相打脸缓存，现场看到的是
 // "播的是另一只片子"。所以 (folder, filename) 必须与 id 一一对应，撞了就自动补 " (2)"。
 // 只在同目录内比（设备的目录边界就在这里），且大小写不敏感（Android 文件系统与人的直觉都不区分）。
-// SELECT 失败时按原名放行：查重是正确性兜底，不该让一次查询失败把已上传完的大文件判死。
-function uniqueMaterialFilename(folder, name, cb) {
+function uniqueFilename(table, folderColumn, folder, name, cb) {
   const dot = name.lastIndexOf('.');
   const base = dot > 0 ? name.slice(0, dot) : name;
   const ext = dot > 0 ? name.slice(dot) : '';
-  db.query('SELECT filename FROM materials WHERE folder = ? AND filename LIKE ?',
+  db.query(`SELECT filename FROM ${table} WHERE ${folderColumn} = ? AND filename LIKE ?`,
     [folder, base.replace(/[\\%_]/g, ch => '\\' + ch) + '%'], (err, rows) => {
-      if (err) return cb(name, false);
+      if (err) return cb(err);
       const taken = {};
       (rows || []).forEach(r => { taken[String(r.filename || '').toLowerCase()] = 1; });
-      if (!taken[name.toLowerCase()]) return cb(name, false);
+      if (!taken[name.toLowerCase()]) return cb(null, name, false);
       let n = 2;
       let cand = name;
       do {
@@ -3795,8 +3804,16 @@ function uniqueMaterialFilename(folder, name, cb) {
         cand = clampStr(base, Math.max(0, 255 - tail.length)) + tail;
         n++;
       } while (taken[cand.toLowerCase()] && n < 1000);
-      cb(cand, true);
+      cb(null, cand, true);
     });
+}
+
+function uniqueMaterialFilename(folder, name, cb) {
+  uniqueFilename('materials', 'folder', folder, name, cb);
+}
+
+function uniquePresetFilename(folder, name, cb) {
+  uniqueFilename('preset_materials', 'folder_id', folder, name, cb);
 }
 
 // 流式计算 MD5（避免大视频整体读入内存）
@@ -3837,6 +3854,25 @@ async function remuxFaststart(filePath) {
     try { fs.unlinkSync(tmp); } catch (e2) {}
   }
   return filePath;
+}
+
+// 同一文件夹的上传与删除串行：避免上传处理到一半目录先被删，最后留下“记录在、文件无”的死链。
+const _folderTails = new Map();
+function acquireFolderLock(name, cb) {
+  const prev = _folderTails.get(name) || Promise.resolve();
+  let release;
+  const tail = new Promise(resolve => { release = resolve; });
+  _folderTails.set(name, tail);
+  prev.then(() => {
+    let released = false;
+    const done = () => {
+      if (released) return;
+      released = true;
+      release();
+      if (_folderTails.get(name) === tail) _folderTails.delete(name);
+    };
+    try { cb(done); } catch (e) { done(); console.error('文件夹操作失败:', e); }
+  });
 }
 
 // multer 实例全局单例（destination 从 req.query.folder 读取）
@@ -3881,89 +3917,98 @@ const logoUploadMiddleware = multer({
 app.post("/api/upload", (req, res) => {
   const folder = uploadFolderOf(req);
   if (!folder) return res.status(400).json({ error: "invalid folder" });
-  uploadMiddleware(req, res, (err) => {
-    if (err) return res.status(400).json({ error: err.message });
-    if (!req.file) return res.status(400).json({ error: "no file" });
+  acquireFolderLock(folder, release => {
+    res.once('finish', release);
+    res.once('close', release);
+    uploadMiddleware(req, res, (err) => {
+      if (err) return res.status(400).json({ error: err.message });
+      if (!req.file) return res.status(400).json({ error: "no file" });
 
-    // 原名先按 UTF-8 反解（见 decodeUploadName）：这一句决定 materials.name/filename 里
-    // 存的是用户起的名字还是一串 latin1 乱码，落盘名不受影响（那边只保留 ASCII 基名）。
-    const originalName = decodeUploadName(req.file.originalname) || 'file';
-    const extMatch = originalName.match(/\.[A-Za-z0-9]+$/);
-    const ext = extMatch ? extMatch[0].toLowerCase() : '';
-    // 类型只认扩展名白名单。以前还写 `|| mimetype.startsWith('video')` 兜底，
-    // 而落盘名保留客户端扩展名（buildSafeUploadName），于是
-    // `evil.html` + `Content-Type: video/mp4` 就能判定成 video，在 /uploads/ 下写出一个
-    // 同源 text/html —— 上传型 stored XSS（当时写接口只认 x-api-key，而那把 key 就写在页面里，等于公开）。
-    // 兜底等于把白名单作废，删掉它才是收口：能落盘的扩展名必然在两组白名单之内。
-    let type = null;
-    if (UPLOAD_VIDEO_EXT.includes(ext)) type = "video";
-    else if (UPLOAD_IMAGE_EXT.includes(ext)) type = "image";
-    if (!type) {
-      safeUnlink(req.file.path);
-      return res.status(400).json({ error: "unsupported file type: " + ext });
-    }
+      // 原名先按 UTF-8 反解（见 decodeUploadName）：这一句决定 materials.name/filename 里
+      // 存的是用户起的名字还是一串 latin1 乱码，落盘名不受影响（那边只保留 ASCII 基名）。
+      const originalName = decodeUploadName(req.file.originalname) || 'file';
+      const extMatch = originalName.match(/\.[A-Za-z0-9]+$/);
+      const ext = extMatch ? extMatch[0].toLowerCase() : '';
+      // 类型只认扩展名白名单。以前还写 `|| mimetype.startsWith('video')` 兜底，
+      // 而落盘名保留客户端扩展名（buildSafeUploadName），于是
+      // `evil.html` + `Content-Type: video/mp4` 就能判定成 video，在 /uploads/ 下写出一个
+      // 同源 text/html —— 上传型 stored XSS（当时写接口只认 x-api-key，而那把 key 就写在页面里，等于公开）。
+      // 兜底等于把白名单作废，删掉它才是收口：能落盘的扩展名必然在两组白名单之内。
+      let type = null;
+      if (UPLOAD_VIDEO_EXT.includes(ext)) type = "video";
+      else if (UPLOAD_IMAGE_EXT.includes(ext)) type = "image";
+      if (!type) {
+        safeUnlink(req.file.path);
+        return res.status(400).json({ error: "unsupported file type: " + ext });
+      }
 
-    const url = "/uploads/" + folder + "/" + req.file.filename;
-    let thumbnail = null;
-    let resolution = null;
+      const url = "/uploads/" + folder + "/" + req.file.filename;
+      let thumbnail = null;
+      let resolution = null;
 
-    const finish = (md5) => {
-      const wanted = clampStr(originalName, 255);
-      uniqueMaterialFilename(folder, wanted, (storedName, renamed) => {
-        const displayName = storedName.replace(/\.[^.]+$/, '');
-        const id = uuidv4();
-        // name/filename/resolution 都按列宽截断：STRICT_TRANS_TABLES 下超宽是整条 INSERT 失败，
-        // 而这里的失败分支会把刚上传完的大文件连同缩略图一起 unlink ——
-        // 用户看到的只有"上传失败"五个字，200MB 白传了。文件名是用户随便起的，拦不住，只能截。
-        db.query("INSERT INTO materials (id,name,filename,url,type,folder,thumbnail,resolution,md5) VALUES (?,?,?,?,?,?,?,?,?)",
-          [id, clampStr(displayName, 255), storedName, url, type, folder, thumbnail,
-           resolution ? clampStr(resolution, 20) : null, md5 || null],
-          (e) => {
-            if (e) {
-              try { require('fs').unlinkSync(req.file.path); } catch (e2) {}
-              if (thumbnail) { try { require('fs').unlinkSync(__dirname + thumbnail); } catch (e2) {} }
-              return res.status(500).json({ error: e.message });
-            }
-            // 改名时把用户原本要的名字一起记账：排查"名字怎么被改了"时一眼看得懂
-            logAction('upload', 'material', { id, name: displayName, folder, type, md5,
-              ...(renamed ? { original_filename: wanted } : {}) });
-            res.json({ id, name: displayName, filename: storedName, url, type, folder, thumbnail, resolution, md5: md5 || null });
+      const finish = (md5) => {
+        const wanted = clampStr(originalName, 255);
+        uniqueMaterialFilename(folder, wanted, (nameErr, storedName, renamed) => {
+          if (nameErr) {
+            try { require('fs').unlinkSync(req.file.path); } catch (e2) {}
+            if (thumbnail) { try { require('fs').unlinkSync(__dirname + thumbnail); } catch (e2) {} }
+            return res.status(500).json({ error: nameErr.message });
           }
-        );
-      });
-    };
+          const displayName = storedName.replace(/\.[^.]+$/, '');
+          const id = uuidv4();
+          // name/filename/resolution 都按列宽截断：STRICT_TRANS_TABLES 下超宽是整条 INSERT 失败，
+          // 而这里的失败分支会把刚上传完的大文件连同缩略图一起 unlink ——
+          // 用户看到的只有"上传失败"五个字，200MB 白传了。文件名是用户随便起的，拦不住，只能截。
+          db.query("INSERT INTO materials (id,name,filename,url,type,folder,thumbnail,resolution,md5) VALUES (?,?,?,?,?,?,?,?,?)",
+            [id, clampStr(displayName, 255), storedName, url, type, folder, thumbnail,
+             resolution ? clampStr(resolution, 20) : null, md5 || null],
+            (e) => {
+              if (e) {
+                try { require('fs').unlinkSync(req.file.path); } catch (e2) {}
+                if (thumbnail) { try { require('fs').unlinkSync(__dirname + thumbnail); } catch (e2) {} }
+                return res.status(500).json({ error: e.message });
+              }
+              // 改名时把用户原本要的名字一起记账：排查"名字怎么被改了"时一眼看得懂
+              logAction('upload', 'material', { id, name: displayName, folder, type, md5,
+                ...(renamed ? { original_filename: wanted } : {}) });
+              res.json({ id, name: displayName, filename: storedName, url, type, folder, thumbnail, resolution, md5: md5 || null });
+            }
+          );
+        });
+      };
 
-    if (type === "video") {
-      (async () => {
-        await remuxFaststart(req.file.path);
-        try {
-          const thumbFile = req.file.filename.replace(/\.[^.]+$/, '') + '.jpg';
-          const thumbPath = __dirname + "/public/uploads/" + folder + "/" + thumbFile;
-          await execFileAsync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
-            '-i', req.file.path, '-ss', '00:00:01', '-vframes', '1', '-q:v', '2', thumbPath]);
-          thumbnail = "/uploads/" + folder + "/" + thumbFile;
-          const probe = await execFileAsync('ffprobe',
-            ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
-          resolution = probe.trim();
-        } catch (e) { /* 缩略图/分辨率失败不阻断上传 */ }
-        md5FileStream(req.file.path).then(finish).catch(() => finish(null));
-      })();
-    } else {
-      (async () => {
-        try {
-          const probe = await execFileAsync('ffprobe',
-            ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
-          resolution = probe.trim();
-        } catch (e) { /* 分辨率探测失败不阻断上传 */ }
-        // 图片以前直接 finish(null) —— 等于每只图片素材永远没有内容指纹。
-        // 设备端 syncFolderWithIds 的判定顺序是「md5 一致 → 跳过」，md5 为空就只能退到
-        // ETag/Last-Modified 复核；而装 APK 与 OTA 都会清掉 prefs（168 实测），那时连 ETag 缓存都没有，
-        // 清单里的 md5 又是空串 → 只能无条件 GET 把整只文件重下一遍。
-        // 摘要算的是落盘后的字节，与 room-materials-v2 下发的 md5、设备下载到的文件同源。
-        // 失败仍按"无指纹"放行：不能因为一次哈希出错就把用户的上传报成失败。
-        md5FileStream(req.file.path).then(finish).catch(() => finish(null));
-      })();
+      if (type === "video") {
+        (async () => {
+          await remuxFaststart(req.file.path);
+          try {
+            const thumbFile = req.file.filename.replace(/\.[^.]+$/, '') + '.jpg';
+            const thumbPath = __dirname + "/public/uploads/" + folder + "/" + thumbFile;
+            await execFileAsync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+              '-i', req.file.path, '-ss', '00:00:01', '-vframes', '1', '-q:v', '2', thumbPath]);
+            thumbnail = "/uploads/" + folder + "/" + thumbFile;
+            const probe = await execFileAsync('ffprobe',
+              ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
+            resolution = probe.trim();
+          } catch (e) { /* 缩略图/分辨率失败不阻断上传 */ }
+          md5FileStream(req.file.path).then(finish).catch(() => finish(null));
+        })();
+      } else {
+        (async () => {
+          try {
+            const probe = await execFileAsync('ffprobe',
+              ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
+            resolution = probe.trim();
+          } catch (e) { /* 分辨率探测失败不阻断上传 */ }
+          // 图片以前直接 finish(null) —— 等于每只图片素材永远没有内容指纹。
+          // 设备端 syncFolderWithIds 的判定顺序是「md5 一致 → 跳过」，md5 为空就只能退到
+          // ETag/Last-Modified 复核；而装 APK 与 OTA 都会清掉 prefs（168 实测），那时连 ETag 缓存都没有，
+          // 清单里的 md5 又是空串 → 只能无条件 GET 把整只文件重下一遍。
+          // 摘要算的是落盘后的字节，与 room-materials-v2 下发的 md5、设备下载到的文件同源。
+          // 失败仍按"无指纹"放行：不能因为一次哈希出错就把用户的上传报成失败。
+          md5FileStream(req.file.path).then(finish).catch(() => finish(null));
+        })();
     }
+    });
   });
 });
 
@@ -4773,133 +4818,131 @@ function initDatabase() {
   // 这四列当年是手工 ALTER 上去的，DDL 里漏了会让全新 MySQL 冷启动时缺列直接报错（register 的
   // INSERT first_seen、按 room_id 定向发送都依赖它们）。表已存在时 IF NOT EXISTS 什么都不做。
   // 注：fingerprint 生产是 VARCHAR(64)，这里保持 VARCHAR(255) —— 只影响新建库，且更宽松不会截断。
-  db.query(`
-    CREATE TABLE IF NOT EXISTS devices (
-      id VARCHAR(64) PRIMARY KEY,
-      name VARCHAR(255),
-      location VARCHAR(255),
-      fingerprint VARCHAR(255),
-      mqtt_id VARCHAR(64),
-      model VARCHAR(100),
-      hardware VARCHAR(100),
-      mac VARCHAR(50),
-      status VARCHAR(50) DEFAULT 'offline',
-      authorized TINYINT(1) DEFAULT 1,
-      config TEXT,
-      status_data TEXT,
-      online_time DATETIME,
-      first_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
-      store VARCHAR(100) DEFAULT '默认店',
-      room_id VARCHAR(36)
-    )
-  `);
-  
-  db.query(`
-    CREATE TABLE IF NOT EXISTS materials (
-      id VARCHAR(36) PRIMARY KEY,
-      name VARCHAR(255),
-      filename VARCHAR(255),
-      url VARCHAR(512),
-      type VARCHAR(50),
-      folder VARCHAR(10),
-      thumbnail VARCHAR(512),
-      resolution VARCHAR(50),
-      md5 VARCHAR(32),
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  // 预设素材表（前端"复制到预设"的目标，folder_id 为 01-30 数字编号）
-  // 这里的列形状就是【S-03f】写入侧只收 01-30 的依据：UI 的预设目录签是写死的 01-30，
-  // 存进来的 folder_id 必须是同一套键，否则那条记录在界面上永远渲染不出来（看不见也删不掉）。
-  // 曾经还有一列 folder_name VARCHAR(100)：三端零写零读，新建库里已去掉；
-  // 生产那列还在（NULL 到底），DROP 属于不可逆 DDL，留到预设层这轮稳定后单独点头再动。
-  db.query(`
-    CREATE TABLE IF NOT EXISTS preset_materials (
-      id VARCHAR(36) PRIMARY KEY,
-      folder_id VARCHAR(50) NOT NULL,
-      filename VARCHAR(255) NOT NULL,
-      url VARCHAR(512) NOT NULL,
-      type VARCHAR(20) DEFAULT 'video',
-      thumbnail VARCHAR(512),
-      md5 VARCHAR(32),
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_folder_id (folder_id)
-    )
-  `);
-
-  // 文件夹备注表
-  db.query(`
-    CREATE TABLE IF NOT EXISTS folder_notes (
-      folder VARCHAR(10) PRIMARY KEY,
-      note VARCHAR(255)
-    )
-  `);
-
-  // 操作日志表
-  db.query(`
-    CREATE TABLE IF NOT EXISTS operation_logs (
-      id INT AUTO_INCREMENT PRIMARY KEY,
-      action VARCHAR(50),
-      target VARCHAR(50),
-      details TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  // APK版本表
-  db.query(`
-    CREATE TABLE IF NOT EXISTS apk_versions (
-      id INT AUTO_INCREMENT PRIMARY KEY,
-      version VARCHAR(50) NOT NULL,
-      version_code INT NOT NULL,
-      filename VARCHAR(255) NOT NULL,
-      filepath VARCHAR(512) NOT NULL,
-      size INT DEFAULT 0,
-      md5 VARCHAR(32) DEFAULT NULL,
-      changelog TEXT,
-      is_latest TINYINT(1) DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  // 旧库补列（MySQL 8 无 ADD COLUMN IF NOT EXISTS，靠 1060 错误码幂等）
-  db.query("ALTER TABLE apk_versions ADD COLUMN md5 VARCHAR(32) DEFAULT NULL", (e) => {
-    if (e && e.code !== 'ER_DUP_FIELDNAME') console.error('apk_versions 加 md5 列失败:', e.message);
+  const ddl = (sql, ignoreDuplicateColumn) => new Promise((resolve, reject) => {
+    db.query(sql, err => {
+      if (err && !(ignoreDuplicateColumn && err.code === 'ER_DUP_FIELDNAME')) return reject(err);
+      resolve();
+    });
   });
 
-  // 设备版本记录表
-  db.query(`
-    CREATE TABLE IF NOT EXISTS device_versions (
-      id INT AUTO_INCREMENT PRIMARY KEY,
-      device_id VARCHAR(64) NOT NULL,
-      version VARCHAR(50) DEFAULT '',
-      version_code INT DEFAULT 0,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      UNIQUE KEY unique_device (device_id)
-    )
-  `);
-  
-  // PAD 签权表（【S-16】）：一房一 PAD、一 PAD 一房；token 只存 sha256。
-  // pad_key 是 PAD 侧安装后生成的稳定标识，换房必须先解绑，否则 bind 回 409。
-  db.query(`
-    CREATE TABLE IF NOT EXISTS room_pads (
-      id VARCHAR(36) PRIMARY KEY,
-      room_id VARCHAR(36) NOT NULL,
-      device_id VARCHAR(64) DEFAULT NULL,
-      name VARCHAR(100) NOT NULL,
-      pad_key CHAR(64) COLLATE utf8mb4_bin NOT NULL,
-      token_hash CHAR(64) COLLATE utf8mb4_bin NOT NULL,
-      bound_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      last_seen DATETIME DEFAULT NULL,
-      last_ip VARCHAR(45) DEFAULT NULL,
-      UNIQUE KEY unique_room_pad (room_id),
-      UNIQUE KEY unique_pad_key (pad_key),
-      UNIQUE KEY unique_pad_token (token_hash)
-    )
-  `);
-
-  console.log('✅ 数据库初始化完成');
-  repairPresetFilenames();
+  Promise.all([
+    ddl(`
+      CREATE TABLE IF NOT EXISTS devices (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(255),
+        location VARCHAR(255),
+        fingerprint VARCHAR(255),
+        mqtt_id VARCHAR(64),
+        model VARCHAR(100),
+        hardware VARCHAR(100),
+        mac VARCHAR(50),
+        status VARCHAR(50) DEFAULT 'offline',
+        authorized TINYINT(1) DEFAULT 1,
+        config TEXT,
+        status_data TEXT,
+        online_time DATETIME,
+        first_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
+        store VARCHAR(100) DEFAULT '默认店',
+        room_id VARCHAR(36)
+      )
+    `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS materials (
+        id VARCHAR(36) PRIMARY KEY,
+        name VARCHAR(255),
+        filename VARCHAR(255),
+        url VARCHAR(512),
+        type VARCHAR(50),
+        folder VARCHAR(10),
+        thumbnail VARCHAR(512),
+        resolution VARCHAR(50),
+        md5 VARCHAR(32),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `),
+    // 预设素材表（前端"复制到预设"的目标，folder_id 为 01-30 数字编号）
+    // 这里的列形状就是【S-03f】写入侧只收 01-30 的依据：UI 的预设目录签是写死的 01-30，
+    // 存进来的 folder_id 必须是同一套键，否则那条记录在界面上永远渲染不出来（看不见也删不掉）。
+    // 曾经还有一列 folder_name VARCHAR(100)：三端零写零读，新建库里已去掉；
+    // 生产那列还在（NULL 到底），DROP 属于不可逆 DDL，留到预设层这轮稳定后单独点头再动。
+    ddl(`
+      CREATE TABLE IF NOT EXISTS preset_materials (
+        id VARCHAR(36) PRIMARY KEY,
+        folder_id VARCHAR(50) NOT NULL,
+        filename VARCHAR(255) NOT NULL,
+        url VARCHAR(512) NOT NULL,
+        type VARCHAR(20) DEFAULT 'video',
+        thumbnail VARCHAR(512),
+        md5 VARCHAR(32),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_folder_id (folder_id)
+      )
+    `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS folder_notes (
+        folder VARCHAR(10) PRIMARY KEY,
+        note VARCHAR(255)
+      )
+    `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS operation_logs (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        action VARCHAR(50),
+        target VARCHAR(50),
+        details TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS apk_versions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        version VARCHAR(50) NOT NULL,
+        version_code INT NOT NULL,
+        filename VARCHAR(255) NOT NULL,
+        filepath VARCHAR(512) NOT NULL,
+        size INT DEFAULT 0,
+        md5 VARCHAR(32) DEFAULT NULL,
+        changelog TEXT,
+        is_latest TINYINT(1) DEFAULT 0,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `),
+    // 旧库补列（MySQL 8 无 ADD COLUMN IF NOT EXISTS，靠 1060 错误码幂等）
+    ddl("ALTER TABLE apk_versions ADD COLUMN md5 VARCHAR(32) DEFAULT NULL", true),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS device_versions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        device_id VARCHAR(64) NOT NULL,
+        version VARCHAR(50) DEFAULT '',
+        version_code INT DEFAULT 0,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY unique_device (device_id)
+      )
+    `),
+    // PAD 签权表（【S-16】）：一房一 PAD、一 PAD 一房；token 只存 sha256。
+    // pad_key 是 PAD 侧安装后生成的稳定标识，换房必须先解绑，否则 bind 回 409。
+    ddl(`
+      CREATE TABLE IF NOT EXISTS room_pads (
+        id VARCHAR(36) PRIMARY KEY,
+        room_id VARCHAR(36) NOT NULL,
+        device_id VARCHAR(64) DEFAULT NULL,
+        name VARCHAR(100) NOT NULL,
+        pad_key CHAR(64) COLLATE utf8mb4_bin NOT NULL,
+        token_hash CHAR(64) COLLATE utf8mb4_bin NOT NULL,
+        bound_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        last_seen DATETIME DEFAULT NULL,
+        last_ip VARCHAR(45) DEFAULT NULL,
+        UNIQUE KEY unique_room_pad (room_id),
+        UNIQUE KEY unique_pad_key (pad_key),
+        UNIQUE KEY unique_pad_token (token_hash)
+      )
+    `)
+  ]).then(() => {
+    console.log('✅ 数据库初始化完成');
+    repairPresetFilenames();
+  }).catch(err => {
+    console.error('❌ 数据库初始化失败:', err.message);
+  });
 }
 
 // ==================== 版本管理 API ====================

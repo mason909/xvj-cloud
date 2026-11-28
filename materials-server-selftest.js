@@ -61,11 +61,12 @@ function response() {
     if (sql.startsWith('INSERT')) { presetDb.inserted = args; return cb(null); }
     throw new Error('unexpected SQL ' + sql);
   } };
-  new Function('app', 'db', 'crypto', 'PRESET_FOLDER_RE', 'resolveUploadPath', 'hasVideoExt', 'clampStr', 'presetFilename', 'logAction', presetRoute)(
+  new Function('app', 'db', 'crypto', 'PRESET_FOLDER_RE', 'resolveUploadPath', 'hasVideoExt', 'clampStr', 'presetFilename', 'uniquePresetFilename', 'logAction', presetRoute)(
     { post(p, fn) { presetHandler = fn; } }, presetDb, crypto, /^(0[1-9]|[12]\d|30)$/,
     x => x && x.startsWith('/uploads/') ? '/tmp/upload' : null,
     name => /\.(mp4|webm|mov|avi|mkv)$/i.test(String(name)),
-    (v, max) => String(v || '').slice(0, max), filenameApi.presetFilename, () => {}
+    (v, max) => String(v || '').slice(0, max), filenameApi.presetFilename,
+    (folder, name, cb) => cb(null, name, false), () => {}
   );
   const presetRes = await response();
   presetHandler({ body: { folder_id: '01', filename: 'clip', url: '/uploads/01/a.mp4', type: 'video' } }, presetRes);
@@ -247,12 +248,14 @@ function response() {
       try { const affected = await work({}); state.events.push('tx-done'); cb(null, affected); } catch (e) { cb(e); }
     };
     const fsMock = { existsSync() { return true; }, rmSync(p) { state.events.push('rm'); state.removed.push(p); } };
-    new Function('app', 'db', 'require', '__dirname', 'isSafeFolderName', 'removeMaterialIdsFromRooms', 'queryConnection', 'withTransaction', 'logAction', 'notifyRoomDevicesOfSync', folderDeleteRoute)(
+    new Function('app', 'db', 'require', '__dirname', 'isSafeFolderName', 'removeMaterialIdsFromRooms', 'queryConnection', 'withTransaction', 'logAction', 'notifyRoomDevicesOfSync', 'acquireFolderLock', folderDeleteRoute)(
       { delete(p, fn) { handler = fn; } }, db, () => fsMock, '/srv/xvj', () => true,
-      removeMaterialIdsFromRooms, queryConnection, withTransaction, () => {}, rid => state.notified.push(rid)
+      removeMaterialIdsFromRooms, queryConnection, withTransaction, () => {}, rid => state.notified.push(rid),
+      (name, cb) => cb(() => { state.events.push('release'); })
     );
     state.call = () => new Promise(resolve => {
-      const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { resolve({ status: this.statusCode, body: b }); } };
+      const listeners = {};
+      const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, once(ev, fn) { listeners[ev] = fn; return this; }, json(b) { resolve({ status: this.statusCode, body: b }); if (listeners.finish) listeners.finish(); } };
       handler({ params: { name: '01' } }, res);
     });
     return state;
