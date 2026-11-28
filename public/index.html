@@ -986,6 +986,8 @@ var s = {
     p: (_PAGES.indexOf(localStorage.getItem('xp')) >= 0) ? localStorage.getItem('xp') : 'materials',
     f: localStorage.getItem('xf') || '01',
     _windowEditorActive: false,
+    _winSaveState: 'idle',  // idle / saving / saved / error
+    _winSaveError: '',
     _cropMode: false,
     _wpMode: false,        // 工作台「墙板配置」编辑模式（纯前端态，不跨页面保留）
     _wpDraft: null,        // 墙板表草稿 {roomId, enabled, path, baud, data_bits/parity/stop_bits, code:{'01':{player,panel}}, baseHw, baseCode}，只跟当前房间绑定
@@ -1040,6 +1042,27 @@ var TABLE_AUTO_SAVE_MS = 500;
 var _wpAutoTimer = null;
 var _psAutoTimer = null;
 
+var _winChannel = null;
+try {
+    _winChannel = new BroadcastChannel('xvj-room-config');
+    _winChannel.onmessage = function(ev) {
+        var msg = ev.data || {};
+        if (!msg.roomId || msg.roomId !== s.rf || s.p !== 'devices') return;
+        apiGet('/api/rooms/' + encodeURIComponent(msg.roomId)).then(function(room) {
+            if (!room || room.error || s.rf !== msg.roomId) return;
+            var idx = s.rooms.findIndex(function(r) { return r.id === msg.roomId; });
+            if (idx >= 0) s.rooms[idx].config = room.config;
+            if (_autoSyncTimer) { clearTimeout(_autoSyncTimer); _autoSyncTimer = null; }
+            _setWinCache(null);
+            _winClearHistory();
+            s._winBaseRev = room.config_rev;
+            s._winSaveState = 'error';
+            s._winSaveError = '另一标签页更新了配置，已加载最新版本；本页未保存的改动已撤销';
+            if (s._windowEditorActive) { renderWinEditorFull(); alert(s._winSaveError); }
+        }).catch(function() {});
+    };
+} catch(e) {}
+
 /**
  * 收起/展开左侧主菜单（不传参即切换）。收起后主显示区多出 174px，
  * 窗口配置的画布与输入截取的画板都按容器像素算缩放，故收起即重排一次。
@@ -1056,6 +1079,16 @@ function toggleNav(off) {
 document.addEventListener('keydown', function(e) {
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyB') { e.preventDefault(); toggleNav(); }
 });
+document.addEventListener('keydown', function(e) {
+    if (!s._windowEditorActive || s.p !== 'devices' || /^(INPUT|TEXTAREA|SELECT)$/.test((e.target || {}).tagName || '')) return;
+    var mod = e.ctrlKey || e.metaKey, key = String(e.key || '').toLowerCase();
+    if (mod && key === 'z') { e.preventDefault(); e.shiftKey ? redoWin() : undoWin(); }
+    else if (mod && key === 'y') { e.preventDefault(); redoWin(); }
+    else if (mod && key === 'c' && s._selWin) { e.preventDefault(); copyWin(); }
+    else if (mod && key === 'v' && s._winClipboard) { e.preventDefault(); pasteWin(); }
+    else if (mod && key === 'd' && s._selWin) { e.preventDefault(); copyWin(); pasteWin(); }
+    else if ((e.key === 'Delete' || e.key === 'Backspace') && s._selWin) { e.preventDefault(); delWin(e, s._selWin.id); }
+});
 
 // 【F-02a】字号档位：只改 <html data-fs>，全站 --fs-* 都乘同一个 --u，一步到位。
 // 存 localStorage 而不是房间配置：这是「我这台显示器」的偏好，不该跟着房间下发到别的机器。
@@ -1069,8 +1102,12 @@ function setFsScale(v) {
     var sel = document.getElementById('fsScale'); if (sel) sel.value = v;
 })();
 // 【F-02】 菜单切换与各页初始化 // function sp(p)
-function sp(p) {
+function sp(p, force) {
     if (_PAGES.indexOf(p) < 0) return;   // 白名单外的页标识不动页面（见【F-01】的 _PAGES）
+    if (p === s.p && !force) return;
+    flushAutoSync();
+    s._windowEditorActive = false;
+    _syncWindowOverlays();
     s.p = p;
     localStorage.setItem('xp', p);
     document.querySelectorAll('.menu li').forEach(function(x) { x.classList.toggle('active', x.dataset.p === p); });
@@ -1821,7 +1858,7 @@ async function sr(id) {
         // 更新 s.rooms 中的房间数据
         var idx = s.rooms.findIndex(function(r){ return r.id === id; });
         if (idx >= 0) { s.rooms[idx] = room; }
-        if (s.rf === id) rmDevice();
+        if (s.rf === id) { s._winBaseRev = room.config_rev; rmDevice(); }
     });
 }
 
@@ -2307,7 +2344,9 @@ function _setWinCache(wins) { s._winCache = wins; s._winKey = wins ? _winCacheKe
 /** 取本房间本幕的 windows：归属键不符即丢弃缓存并回读本房间配置，绝不复用别房间的数据 */
 function _getWinCache(cfg) {
     if (s._winKey !== _winCacheKey()) _setWinCache(null);
-    if (s._winCache && s._winCache.length) return s._winCache;
+    if (s._winCache != null) return s._winCache;
+    var room = s.rooms.find(function(r) { return r.id === s.rf; });
+    if (room && room.config_rev) s._winBaseRev = room.config_rev;
     s._selWin = null;
     var wins = ((((cfg || {}).scenes) || {})[s._curScene || 'A'] || {}).windows || [];
     _setWinCache(wins.slice());
@@ -2318,6 +2357,7 @@ async function _resetWinEditorState() {
     await flushAutoSync();     // 先落库最后一次编辑：此刻 s.rf 仍是旧房间，缓存也还是旧房间的窗口
                                //（定时器已由 flushAutoSync 清掉，不会到点后拿着新房间的键误判）
     _setWinCache(null);
+    _winClearHistory();
     s._selWin = null; s._selWinMap = { A: null, B: null };
     s._cropRatioLock = {}; s._winRatioLock = {};
     _cropDrag = null; _dragging = null;
@@ -2326,6 +2366,7 @@ async function _resetWinEditorState() {
 async function switchScene(id) {
     await flushAutoSync();   // 先把防抖里最后一次编辑落库（此时还认得旧幕），再切。
                              // 不 await 就是两条整份 config 的 PUT 交叠：服务端各读各写，后落的把先落的抹掉
+    if ((s._curScene || 'A') !== id) _winClearHistory();
     var oldS = s._curScene || 'A';
     s._selWinMap = s._selWinMap || { A: null, B: null };
     s._selWinMap[oldS] = s._selWin ? s._selWin.id : null; // 保存当前 scene 的选中窗口
@@ -5156,19 +5197,27 @@ async function saveOutputBase(w, h) {
     }
     try {
         await flushAutoSync();
-        var roomObj = await apiGet('/api/rooms/' + encodeURIComponent(s.rf));
-        if (!roomObj || roomObj.error) throw new Error((roomObj && roomObj.error) || '房间不存在');
-        var cfg = _loadRoomCfg(roomObj);
-        if (clear) delete cfg.output; else cfg.output = { w: w, h: h };
-        await apiCall('/api/rooms/' + encodeURIComponent(s.rf), {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ config: JSON.stringify(cfg) })
+        var rid = s.rf;
+        var run = _winSaveTail.then(async function () {
+            var roomObj = await apiGet('/api/rooms/' + encodeURIComponent(rid));
+            if (!roomObj || roomObj.error) throw new Error((roomObj && roomObj.error) || '房间不存在');
+            var cfg = _loadRoomCfg(roomObj);
+            if (clear) delete cfg.output; else cfg.output = { w: w, h: h };
+            var saved = await apiCall('/api/rooms/' + encodeURIComponent(rid), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: roomObj.config_rev })
+            });
+            var fresh = await apiGet('/api/rooms/' + encodeURIComponent(rid));
+            var ridx = (s.rooms || []).findIndex(function (x) { return x.id === rid; });
+            if (ridx >= 0 && fresh && !fresh.error) {
+                s.rooms[ridx].config = fresh.config;
+                s.rooms[ridx].config_rev = fresh.config_rev;
+            }
+            if (s.rf === rid && saved.config_rev) s._winBaseRev = saved.config_rev;
         });
-        // 以服务端那份为准回灌内存（存进去的形状是归一过的，别拿本地猜测值刷画布）
-        var fresh = await apiGet('/api/rooms/' + encodeURIComponent(s.rf));
-        var ridx = (s.rooms || []).findIndex(function (x) { return x.id === s.rf; });
-        if (ridx >= 0 && fresh && !fresh.error) s.rooms[ridx].config = fresh.config;
+        _winSaveTail = run.catch(function () {});
+        await run;
     } catch (e) {
         alert('保存输出基准失败: ' + e.message);
     }
@@ -5282,6 +5331,12 @@ function renderWinEditorFull() {
         + (winTab === 'video' ? '<span class="win-item-mode" title="归属模式' + _winHdmiMode(w) + '：播放设置「点歌屏模式」选模式' + _winHdmiMode(w) + '时屏上才出这扇窗">模式' + _winHdmiMode(w) + '</span>' : '')
         + '<button class="win-item-del" title="删除这个窗口" onclick="delWin(event,\'' + escJsA(w.id) + '\')">×</button></div>'; }); }
     h += '</div></div>';
+    var _saveText = s._winSaveState === 'saving' ? '保存中…' : (s._winSaveState === 'error' ? '保存失败 · 点保存重试' : (s._winSaveState === 'saved' ? '已保存' : '无未保存改动'));
+    h += '<div style="display:flex;flex-wrap:wrap;gap:4px;padding:6px 0;color:#888;font-size:var(--fs-micro)"><span id="winSaveState">' + esc(_saveText) + '</span><button class="lock-btn" onclick="undoWin()" title="撤销 Ctrl+Z">撤销</button><button class="lock-btn" onclick="redoWin()" title="重做 Ctrl+Y">重做</button><button class="lock-btn" onclick="copyWin()" title="复制选中窗口 Ctrl+C">复制</button><button class="lock-btn" onclick="pasteWin()" title="粘贴 Ctrl+V">粘贴</button></div>';
+    if (s._selWin) {
+        h += '<div style="display:flex;flex-wrap:wrap;gap:4px;padding-bottom:6px"><button class="lock-btn" onclick="_winLayer(\'bottom\')">置底</button><button class="lock-btn" onclick="_winLayer(\'down\')">下移</button><button class="lock-btn" onclick="_winLayer(\'up\')">上移</button><button class="lock-btn" onclick="_winLayer(\'top\')">置顶</button></div>';
+        h += '<div style="display:flex;flex-wrap:wrap;gap:4px;padding-bottom:6px"><button class="lock-btn" onclick="_winAlign(\'left\')">左齐</button><button class="lock-btn" onclick="_winAlign(\'hcenter\')">水平居中</button><button class="lock-btn" onclick="_winAlign(\'right\')">右齐</button><button class="lock-btn" onclick="_winAlign(\'top\')">顶齐</button><button class="lock-btn" onclick="_winAlign(\'vcenter\')">垂直居中</button><button class="lock-btn" onclick="_winAlign(\'bottom\')">底齐</button><button class="lock-btn" onclick="_winDistribute()">水平等距</button></div>';
+    }
     h += '<div class="win-prop-panel" id="winPropPanel"><div class="win-prop-title">属性</div>';
     if (s._selWin) {
         var w = s._selWin, ct = w.content || {};
@@ -5420,7 +5475,7 @@ function renderWinCanvas(wins) {
             : (sel ? ';background:rgba(' + _rgb + ',0.18)' : ';background:rgba(' + _rgb + ',0.08)');
         var el = document.createElement('div');
         el.className = 'win-rect' + (_isVideo ? ' video' : '') + (sel ? ' selected' : '');
-        el.style.cssText = 'position:absolute;left:' + rx + 'px;top:' + ry + 'px;width:' + rw + 'px;height:' + rh + 'px;z-index:' + (w.zIndex||1) + ';box-sizing:border-box;border:2px solid rgba(' + _rgb + ',0.7);border-radius:3px;cursor:move;display:flex;align-items:center;justify-content:center;overflow:hidden;min-width:20px;min-height:20px;user-select:none' + _bg + (sel ? ';border-color:' + _col : '') + (dim ? ';pointer-events:none;cursor:default' : '');
+        el.style.cssText = 'position:absolute;left:' + rx + 'px;top:' + ry + 'px;width:' + rw + 'px;height:' + rh + 'px;z-index:' + (w.zIndex||1) + ';box-sizing:border-box;border:2px solid rgba(' + _rgb + ',0.7);border-radius:3px;cursor:move;display:flex;align-items:center;justify-content:center;overflow:hidden;min-width:20px;min-height:20px;user-select:none;touch-action:none' + _bg + (sel ? ';border-color:' + _col : '') + (dim ? ';pointer-events:none;cursor:default' : '');
         _applyWinTransform(el, w);
         // 压暗要放在 _applyWinTransform 之后：它按窗口自身的 opacity/enabled 重写 style.opacity
         if (dim) el.style.opacity = _dimWinOpacity(w);
@@ -5438,21 +5493,25 @@ function renderWinCanvas(wins) {
         el.innerHTML += '<div style="position:absolute;width:8px;height:8px;background:' + _col + ';border-radius:50%;cursor:se-resize;right:-4px;bottom:-4px;z-index:9" data-dir="br"></div>';
         el.tabIndex = 0;   // 可聚焦：聚焦=方向键当前作用于这个窗口框
         el.setAttribute('aria-label', (w.name || w.id) + ' 窗口框（方向键微调位置）');
-        el.onmousedown = function(e) {
+        el.onpointerdown = function(e) {
+            if (e.button != null && e.button !== 0) return;
             e.stopPropagation();
             e.preventDefault();   // 不阻断默认动作的话，浏览器会把焦点打到已被重绘替换掉的旧节点，聚焦会丢
             selWin(w.id);
             // selWin 会重绘画布，旧元素已被替换，聚焦要落到重绘后的那个框上
             var ne = document.querySelector('[data-win-id="' + w.id + '"]');
             if (ne) ne.focus();
+            _winRemember();
             _dragging = { winId: w.id, mode: e.target.dataset.dir ? 'resize' : 'move', dir: e.target.dataset.dir || null, startX: e.clientX, startY: e.clientY, startWin: Object.assign({}, w) };
         };
         canvas.appendChild(el);
     });
-    document.removeEventListener('mousemove', winCanvasMouseMove);
-    document.removeEventListener('mouseup', winCanvasMouseUp);
-    document.addEventListener('mousemove', winCanvasMouseMove);
-    document.addEventListener('mouseup', winCanvasMouseUp);
+    document.removeEventListener('pointermove', winCanvasMouseMove);
+    document.removeEventListener('pointerup', winCanvasMouseUp);
+    document.removeEventListener('pointercancel', winCanvasMouseUp);
+    document.addEventListener('pointermove', winCanvasMouseMove);
+    document.addEventListener('pointerup', winCanvasMouseUp);
+    document.addEventListener('pointercancel', winCanvasMouseUp);
     var info = document.getElementById('winCanvasInfo');
     if (info) {
         info.textContent = (cropped ? _viewW + ' × ' + _viewH + ' · 主屏' : deviceW + ' × ' + deviceH)
@@ -5580,30 +5639,28 @@ function winCanvasMouseMove(e) {
     var lines = snapOn ? _snapLines(id) : null;
     // 副屏关（可见区只是输出的一截）时把落点收在可见区内：画布外的框看不见也拖不回来，等于丢窗
     var cropView = _viewW < _designW || _viewH < _designH;
+    var boundX = cropView ? _viewX : 0, boundY = cropView ? _viewY : 0;
+    var boundW = cropView ? _viewW : _designW, boundH = cropView ? _viewH : _designH;
     if (_dragging.mode === 'move') {
-        var newX = Math.max(0, Math.round(sW.x + dx / _canvasScale));
-        var newY = Math.max(0, Math.round(sW.y + dy / _canvasScale));
+        var newX = Math.round(sW.x + dx / _canvasScale);
+        var newY = Math.round(sW.y + dy / _canvasScale);
         if (tol) {
             // 整框平移，所以左/中/右三个点吸到同一条线时位移量一起作用在 x 上
             var hitV = _snapShift([newX, newX + w.width / 2, newX + w.width], lines.v, tol);
             var hitH = _snapShift([newY, newY + w.height / 2, newY + w.height], lines.h, tol);
             if (hitV) { newX += hitV.d; _snapTake('v', hitV); }
             if (hitH) { newY += hitH.d; _snapTake('h', hitH); }
-            newX = Math.max(0, Math.round(newX));
-            newY = Math.max(0, Math.round(newY));
+            newX = Math.round(newX);
+            newY = Math.round(newY);
         }
-        if (cropView) {
-            newX = Math.min(Math.max(newX, _viewX), Math.max(_viewX, _viewX + _viewW - w.width));
-            newY = Math.min(Math.max(newY, _viewY), Math.max(_viewY, _viewY + _viewH - w.height));
-        }
+        newX = Math.min(Math.max(newX, boundX), Math.max(boundX, boundX + boundW - w.width));
+        newY = Math.min(Math.max(newY, boundY), Math.max(boundY, boundY + boundH - w.height));
         w.x = newX; w.y = newY;
     } else {
         var newW = Math.max(64, Math.round(sW.width + dx / _canvasScale));
         var newH = Math.max(64, Math.round(sW.height + dy / _canvasScale));
-        if (cropView) {
-            newW = Math.min(newW, Math.max(64, Math.round(_viewX + _viewW - sW.x)));
-            newH = Math.min(newH, Math.max(64, Math.round(_viewY + _viewH - sW.y)));
-        }
+        newW = Math.min(newW, Math.max(64, Math.round(boundX + boundW - sW.x)));
+        newH = Math.min(newH, Math.max(64, Math.round(boundY + boundH - sW.y)));
         if (tol) {
             // 拖角时对边钉住不动，能吸的只有"正在被拖的这两条边"；吸上后反算宽高
             var r = sW.x + newW, b = sW.y + newH;
@@ -5612,7 +5669,11 @@ function winCanvasMouseMove(e) {
             if (hitR) { newW = Math.max(64, Math.round(r + hitR.d - sW.x)); _snapTake('v', hitR); }
             if (hitB) { newH = Math.max(64, Math.round(b + hitB.d - sW.y)); _snapTake('h', hitB); }
         }
-        if (s._winRatioLock && s._winRatioLock[id]) { newH = Math.round(newW * sW.height / sW.width); }
+        if (s._winRatioLock && s._winRatioLock[id]) {
+            newH = Math.round(newW * sW.height / sW.width);
+            if (newH > boundY + boundH - sW.y) { newH = boundY + boundH - sW.y; newW = Math.round(newH * sW.width / sW.height); }
+        }
+        newW = Math.max(64, newW); newH = Math.max(64, newH);
         w.width = newW; w.height = newH;
     }
     _paintSnapGuides();
@@ -6144,6 +6205,7 @@ function selWin(id) {
     var cfg = {};
     try { cfg = r.config ? (typeof r.config === 'string' ? JSON.parse(r.config) : r.config) : {}; } catch(e) {}
     var curS = s._curScene || 'A';
+    var sceneData = (cfg.scenes && cfg.scenes[curS]) || { windows: [] };
 
     // 【BugFix-20260402-v3】A/B 隔离检查
     if (cfg.scenes && cfg.scenes.A && cfg.scenes.B && cfg.scenes.A.windows === cfg.scenes.B.windows) {
@@ -6170,6 +6232,123 @@ function selWin(id) {
     renderWinEditorFull();
 }
 
+function _clampWinGeom(w) {
+    var W = _designW || 1920, H = _designH || 1080;
+    w.width = Math.round(Math.min(W, Math.max(64, Number(w.width) || 64)));
+    w.height = Math.round(Math.min(H, Math.max(64, Number(w.height) || 64)));
+    w.x = Math.round(Math.min(W - w.width, Math.max(0, Number(w.x) || 0)));
+    w.y = Math.round(Math.min(H - w.height, Math.max(0, Number(w.y) || 0)));
+    return w;
+}
+
+function _renderWinSaveState() {
+    var el = document.getElementById('winSaveState');
+    if (!el) return;
+    el.textContent = s._winSaveState === 'saving' ? '保存中…' : (s._winSaveState === 'error' ? '保存失败 · 点保存重试' : (s._winSaveState === 'saved' ? '已保存' : '无未保存改动'));
+    el.style.color = s._winSaveState === 'error' ? '#e94560' : '#888';
+}
+var _winUndo = [], _winRedo = [], _winUndoAt = 0, _winUndoKey = '';
+function _winClearHistory() {
+    _winUndo = []; _winRedo = []; _winUndoAt = 0; _winUndoKey = '';
+}
+function _winHistoryKey() { return _winCacheKey(); }
+function _winRemember() {
+    var key = _winHistoryKey();
+    if (_winUndoKey && _winUndoKey !== key) { _winUndo = []; _winRedo = []; }
+    _winUndoKey = key;
+    var now = Date.now();
+    if (now - _winUndoAt < 400) return;
+    _winUndoAt = now;
+    _winUndo.push(JSON.stringify({ wins: s._winCache || [], sel: s._selWin && s._selWin.id }));
+    if (_winUndo.length > 50) _winUndo.shift();
+    _winRedo = [];
+}
+function _winRestoreHistory(json) {
+    var data = JSON.parse(json), wins = Array.isArray(data) ? data : data.wins;
+    var selectedId = Array.isArray(data) ? null : data.sel;
+    _setWinCache(wins);
+    var r = s.rooms.find(function(x) { return x.id === s.rf; });
+    if (r) {
+        var cfg = _loadRoomCfg(r);
+        cfg.scenes[s._curScene || 'A'].windows = wins;
+        r.config = cfg;
+    }
+    s._selWin = selectedId ? Object.assign({}, wins.find(function(w) { return w.id === selectedId; }) || null) : null;
+    renderWinEditorFull();
+    autoSyncWinConfig();
+}
+function undoWin() {
+    if (!_winUndo.length) return;
+    _winRedo.push(JSON.stringify({ wins: s._winCache || [], sel: s._selWin && s._selWin.id }));
+    _winRestoreHistory(_winUndo.pop());
+}
+function redoWin() {
+    if (!_winRedo.length) return;
+    _winUndo.push(JSON.stringify({ wins: s._winCache || [], sel: s._selWin && s._selWin.id }));
+    _winRestoreHistory(_winRedo.pop());
+}
+function copyWin() {
+    if (!s._selWin) return;
+    s._winClipboard = JSON.parse(JSON.stringify(s._selWin));
+}
+function pasteWin() {
+    if (!s._winClipboard || !s.rf) return;
+    _winRemember();
+    var cfg = _loadRoomCfg(s.rooms.find(function(x) { return x.id === s.rf; }));
+    var wins = _getWinCache(cfg), w = JSON.parse(JSON.stringify(s._winClipboard));
+    window._winIdTs = Math.max(window._winIdTs || 0, Date.now());
+    w.id = 'win_' + (++window._winIdTs);
+    w.name = String(w.name || '窗口') + ' 副本';
+    w.zIndex = wins.length + 1;
+    _clampWinGeom(w); w.x = Math.min(_designW - w.width, w.x + 32); w.y = Math.min(_designH - w.height, w.y + 32);
+    wins.push(w); _setWinCache(wins); cfg.scenes[s._curScene || 'A'].windows = wins;
+    s._selWin = Object.assign({}, w); s._winTab = _winKind(w);
+    renderWinEditorFull(); autoSyncWinConfig();
+}
+function _winLayer(action) {
+    if (!s._selWin) return;
+    _winRemember();
+    var wins = s._winCache || [], w = wins.find(function(x) { return x.id === s._selWin.id; });
+    if (!w) return;
+    var sorted = wins.slice().sort(function(a, b) { return (a.zIndex || 0) - (b.zIndex || 0); });
+    sorted = sorted.filter(function(x) { return x.id !== w.id; });
+    if (action === 'top') sorted.push(w);
+    else if (action === 'bottom') sorted.unshift(w);
+    else {
+        var i = wins.indexOf(w);
+        var j = action === 'up' ? i + 1 : i - 1;
+        if (j < 0 || j >= wins.length) return;
+        wins[i] = wins[j]; wins[j] = w;
+    }
+    if (action === 'top' || action === 'bottom') wins = sorted;
+    wins.forEach(function(x, i) { x.zIndex = i + 1; });
+    _setWinCache(wins); renderWinEditorFull(); autoSyncWinConfig();
+}
+function _winAlign(mode) {
+    if (!s._selWin) return;
+    _winRemember();
+    var w = s._selWin, cache = s._winCache.find(function(x) { return x.id === w.id; });
+    if (mode === 'left') w.x = _viewX;
+    else if (mode === 'hcenter') w.x = _viewX + (_viewW - w.width) / 2;
+    else if (mode === 'right') w.x = _viewX + _viewW - w.width;
+    else if (mode === 'top') w.y = _viewY;
+    else if (mode === 'vcenter') w.y = _viewY + (_viewH - w.height) / 2;
+    else if (mode === 'bottom') w.y = _viewY + _viewH - w.height;
+    _clampWinGeom(w);
+    if (cache) Object.assign(cache, w);
+    renderWinEditorFull(); autoSyncWinConfig();
+}
+function _winDistribute() {
+    var wins = (s._winCache || []).slice().sort(function(a, b) { return a.x - b.x; });
+    if (wins.length < 3) { alert('等距分布至少需要三个窗口'); return; }
+    _winRemember();
+    var left = wins[0].x, right = wins[wins.length - 1].x + wins[wins.length - 1].width;
+    var used = wins.reduce(function(n, w) { return n + w.width; }, 0);
+    var gap = (right - left - used) / (wins.length - 1), x = left;
+    wins.forEach(function(w) { w.x = Math.round(x); x += w.width + gap; });
+    renderWinEditorFull(); autoSyncWinConfig();
+}
+
 /**
  * 添加新窗口
  * 自动生成唯一 ID，插入 windows 数组，触发 renderWinEditorFull()
@@ -6177,15 +6356,17 @@ function selWin(id) {
  * 不跟随墙板、模式1（点歌窗有三套配置，模式在属性栏改）。尺寸取画布 1/3 的 16:9、落在左上角、zIndex 排到最后。
  * 跟随墙板（2026-11-17 用户定调：新建窗口一律默认跟随墙板，不需要的再去属性栏取消）
  */
-function addWin() {
-    var r = s.rooms.find(function(x) { return x.id === s.rf; });
-    if (!r) return;
+async function addWin() {
+    if (!s.rf) return;
+    await flushAutoSync();
+    var rid = s.rf;
+    var r = s.rooms.find(function(x) { return x.id === rid; });
+    if (!r || s.rf !== rid) return;
     var curS = s._curScene || 'A';
-    // 【BugFix】这里以前自己解析 config + 手写一份 scenes 骨架，只补「整个幕缺失」；
-    // 幕对象存在但没带 windows 时，下面那句 windows.slice() 直接抛 TypeError，点「+ 添加」毫无反应。
-    // 统一走 _loadRoomCfg()：它是补齐 scenes 骨架的唯一入口，A/B 引用拆分也在那里做。
     var cfg = _loadRoomCfg(r);
-    var wins = cfg.scenes[curS].windows.slice(); // ← 永远拷贝，不直接用原数组
+    _winRemember();
+    var wins = _getWinCache(cfg).slice();
+    var before = wins.map(function(w) { return Object.assign({}, w); });
 
     // Date.now() 在同一毫秒的连续调用里会重复（连点 + 添加），id 撞车会让两片切片共用编辑态
     window._winIdTs = Math.max(window._winIdTs || 0, Date.now());
@@ -6219,13 +6400,8 @@ function addWin() {
     var ridx = s.rooms.findIndex(function(r){ return r.id === s.rf; });
     if (ridx >= 0) { r.config = cfg; s.rooms[ridx].config = cfg; }
 
-    // 保存到服务器：落库后服务端收敛点会给本房间已授权设备发 update_windows（新窗口是结构变化，
-    // 设备自行回退全量重建），前端不再补 doSyncRoom
-    fetch('/api/rooms/' + encodeURIComponent(s.rf) + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({windows: wins, sceneId: curS}) })
-      .then(function(res){ return res.json().then(function(d){ return {ok: res.ok, d: d}; }); })
-      // 失败一定要说：addWin 已经在本地内存里把窗口加进去了，不写库的话刷新一下就有、刷新一下就没
-      .then(function(ret){ if (ret.ok && ret.d.success) { renderWinEditorFull(); } else { alert('添加窗口失败: ' + (ret.d.error || '未知错误')); } })
-      .catch(function(e){ alert('添加窗口失败: ' + e.message); });
+    renderWinEditorFull();
+    return saveWindows(false, { rid: rid, scene: curS, before: before, after: wins, label: '添加窗口' });
 }
 
 /**
@@ -6233,38 +6409,26 @@ function addWin() {
  * @param {Event} e - 冒泡事件（用于阻止传播）
  * @param {string} id - 窗口 ID
  */
-function delWin(e, id) {
+async function delWin(e, id) {
     e.stopPropagation();
     if (!confirm('删除此窗口？')) return;
-    var r = s.rooms.find(function(x) { return x.id === s.rf; });
+    if (!s.rf) return;
+    await flushAutoSync();
+    var rid = s.rf, curS2 = s._curScene || 'A';
+    if (s.rf !== rid) return;
+    var r = s.rooms.find(function(x) { return x.id === rid; });
     if (!r) return;
-    var cfg = {};
-    try { cfg = r.config ? (typeof r.config === 'string' ? JSON.parse(r.config) : r.config) : {}; } catch(e) {}
-    var curS2 = s._curScene || 'A';
-
-    // 【BugFix-20260402-v2】同样做隔离检查
-    if (cfg.scenes && cfg.scenes.A && cfg.scenes.B && cfg.scenes.A.windows === cfg.scenes.B.windows) {
-        cfg.scenes.A.windows = (cfg.scenes.A.windows || []).slice();
-        cfg.scenes.B.windows = (cfg.scenes.B.windows || []).slice();
-    }
-
-    var scene2 = (cfg.scenes && cfg.scenes[curS2]) ? cfg.scenes[curS2] : {};
-    var wins = (scene2.windows || []).filter(function(w) { return w.id !== id; });
-    cfg.scenes[curS2].windows = wins; // ← 直接赋值为 filter 后的新数组（天然独立）
-
-    var ridx2 = s.rooms.findIndex(function(r){ return r.id === s.rf; });
-    if (ridx2 >= 0) { r.config = cfg; s.rooms[ridx2].config = cfg; }
-
-    var _rid0 = s.rf, _k0 = _winCacheKey();   // 请求可能跨房间切换才回来，落库与回写都只认发起时的房间
-    fetch('/api/rooms/' + encodeURIComponent(_rid0) + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({windows: wins, sceneId: curS2}) })
-      .then(function(res){ return res.json().then(function(d){ return {ok: res.ok, d: d}; }); })
-      // 设备通知由服务端收敛点负责；这里失败必须报出来，否则"删掉了"其实只是本地视图
-      .then(function(ret){
-        if (!ret.ok || !ret.d.success) { alert('删除窗口失败: ' + (ret.d.error || '未知错误')); return; }
-        if (_winCacheKey() !== _k0) return;
-        _setWinCache(wins); s._selWin = null; renderWinEditorFull();
-      })
-      .catch(function(e){ alert('删除窗口失败: ' + e.message); });
+    var cfg = _loadRoomCfg(r);
+    _winRemember();
+    var wins = _getWinCache(cfg).slice();
+    var before = wins.map(function(w) { return Object.assign({}, w); });
+    wins = wins.filter(function(w) { return w.id !== id; });
+    cfg.scenes[curS2].windows = wins;
+    _setWinCache(wins);
+    if (s._selWin && s._selWin.id === id) s._selWin = null;
+    r.config = cfg;
+    renderWinEditorFull();
+    return saveWindows(false, { rid: rid, scene: curS2, before: before, after: wins, label: '删除窗口' });
 }
 
 // 侧栏数字框/下拉改属性：s._selWin 和 _winCache 里同 id 的那份都要写（两者可能已不是同一对象，
@@ -6272,6 +6436,14 @@ function delWin(e, id) {
 // 最后 autoSyncWinConfig() 去抖推送 live update_windows。
 function updWinField(field, value) {
     if (!s._selWin) return;
+    _winRemember();
+    if (['x', 'y', 'width', 'height'].indexOf(field) >= 0) {
+        var geom = _clampWinGeom(Object.assign({}, s._selWin));
+        geom[field] = value;
+        value = _clampWinGeom(geom)[field];
+    }
+    if (field === 'zIndex') value = Math.max(1, Math.min(9999, parseInt(value, 10) || 1));
+    if (field === 'rotation') value = [0, 90, 180, 270].indexOf(Number(value)) >= 0 ? Number(value) : 0;
     var id = s._selWin.id, wins = s._winCache || [];
     var w = wins.find(function(x) { return x.id === id; });
     // 比例锁定：数字框改宽/高时另一边按「修改前」的宽高比跟随，与画布拖拽 winCanvasMouseMove 同一规则
@@ -6322,26 +6494,19 @@ function updWinRot(v) {
 }
 
 // 场景总亮度：写入当前场景 master（新建字面量，A/B 不共享引用），复用 windows 接口即时推送
-function updSceneMaster(v) {
-    var r = s.rooms.find(function(x) { return x.id === s.rf; });
-    if (!r) return;
-    var cfg = {};
-    try { cfg = typeof r.config === 'string' ? JSON.parse(r.config) : (r.config || {}); } catch(e) { return; }
-    if (!cfg.scenes) cfg.scenes = {};
+async function updSceneMaster(v) {
+    if (!s.rf) return;
+    await flushAutoSync();
+    var rid = s.rf;
+    var r = s.rooms.find(function(x) { return x.id === rid; });
+    if (!r || s.rf !== rid) return;
+    var cfg = _loadRoomCfg(r);
     var curS = s._curScene || 'A';
-    if (!cfg.scenes[curS]) cfg.scenes[curS] = { name: curS === 'A' ? '第一幕' : '第二幕', folder_mappings: {}, windows: [] };
+    var beforeMaster = Object.assign({}, cfg.scenes[curS].master || {});
+    var wins = _getWinCache(cfg).slice();
     cfg.scenes[curS].master = { brightness: v };
     r.config = cfg;
-    var ridx = s.rooms.findIndex(function(x){ return x.id === s.rf; });
-    if (ridx >= 0) s.rooms[ridx].config = cfg;
-    var wins = _getWinCache(cfg);
-    // 松手这一次是权威写入：不带 live → 服务端落库后经收敛点发 update_windows（含 master 亮度）
-    fetch('/api/rooms/' + encodeURIComponent(s.rf) + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({windows: wins, sceneId: curS, master: {brightness: v}}) })
-        .then(function(res){ return res.json().then(function(d){ return {ok: res.ok, d: d}; }); })
-        // 松手写的这一笔是真值：只 console.error 的话，界面停在拖到的位置，云端还是旧亮度，
-        // 设备端下一次全量同步就"自己变暗回去"了
-        .then(function(ret){ if (!ret.ok || !ret.d.success) alert('总亮度保存失败: ' + (ret.d.error || '未知错误')); })
-        .catch(function(e){ alert('总亮度保存失败: ' + e.message); });
+    return saveWindows(false, { rid: rid, scene: curS, wins: wins, beforeMaster: beforeMaster, afterMaster: { brightness: v }, label: '总亮度' });
 }
 
 // ============================================================================
@@ -6356,6 +6521,7 @@ var _autoSyncTimer = null;
 //（不打断播放）。需要全量同步（素材检查/通知全部设备）时仍用"💾 保存并推送"按钮
 function autoSyncWinConfig() {
     if (!s.rf) return;
+    s._winSaveState = 'idle'; s._winSaveError = '';
     var _k = _winCacheKey();   // 防抖窗口内可能切了房间/幕：到点只认发起时的那一间，否则直接丢弃
     if (_autoSyncTimer) clearTimeout(_autoSyncTimer);
     _autoSyncTimer = setTimeout(function() {
@@ -6410,6 +6576,7 @@ function setWinContentType(type) {
     if (w) w.content = Object.assign({}, s._selWin.content);
     s._winTab = _winKind(s._selWin);   // 换类型后列表跟着跳：改成点歌屏就落到「点歌窗」卡
     renderWinEditorFull();
+    autoSyncWinConfig();
 }
 
 function toggleWinRatio(id) {
@@ -6421,9 +6588,11 @@ function toggleWinRatio(id) {
 
 function setWinRatio(ratioStr) {
     if (!s._selWin) return;
+    _winRemember();
     var parts = ratioStr.split(','), rw = parseInt(parts[0]), rh = parseInt(parts[1]);
     if (!rw || !rh) return;
     s._selWin.width = Math.round(s._selWin.height * rw / rh);
+    _clampWinGeom(s._selWin);
     var wEl = document.getElementById('wpW');
     if (wEl) wEl.value = s._selWin.width;
     var id = s._selWin.id, wins = s._winCache || [];
@@ -6452,56 +6621,108 @@ var _winSaveTail = Promise.resolve();
  * 入队即定格这一次要写的那一份：排队期间用户可能已经切了房间/幕，落库的必须是他按下改动时的画面
  * （flushAutoSync 的"此刻 s.rf 还是被编辑的那一间"这条前提，靠这里才在异步队列下继续成立）。
  */
-function saveWindows(silent) {
+function saveWindows(silent, op) {
     if (!s.rf) return Promise.resolve();
-    var _sRoom = s.rooms.find(function(x) { return x.id === s.rf; });
-    var _sCfg = {};
-    try { _sCfg = _sRoom ? (typeof _sRoom.config === 'string' ? JSON.parse(_sRoom.config) : (_sRoom.config || {})) : {}; } catch(e9) {}
-    var wins = _getWinCache(_sCfg);   // 只可能落本房间本幕的数据：归属键不符会先作废缓存再回读本房间配置
-    var scene = s._curScene || 'A';
+    var rid = s.rf, scene = s._curScene || 'A', key = _winCacheKey();
+    var room = s.rooms.find(function(x) { return x.id === rid; });
+    var cfg = {};
+    try { cfg = room ? (typeof room.config === 'string' ? JSON.parse(room.config) : (room.config || {})) : {}; } catch(e9) {}
+    cfg.scenes = cfg.scenes || {};
+    cfg.scenes[scene] = cfg.scenes[scene] || { windows: [], master: { brightness: 1 } };
+    var wins = JSON.parse(JSON.stringify((op && op.wins) || _getWinCache(cfg)));
     var payload = { windows: wins, sceneId: scene,
-                    master: ((_sCfg.scenes || {})[scene] || {}).master || { brightness: 1 } };
+                    master: JSON.parse(JSON.stringify((op && op.afterMaster) || cfg.scenes[scene].master || { brightness: 1 })) };
     if (silent) payload.live = true;
-    var snap = { rid: s.rf, key: _winCacheKey(), scene: scene, wins: wins, body: JSON.stringify(payload) };
-    var run = _winSaveTail.then(function () { return _saveWindows(silent, snap); });
-    // 尾巴只负责"排到我"：一次失败（alert 已在 _saveWindows 里处理过）不能把后面的写全卡住
+    if (s._winBaseRev) payload.baseRev = s._winBaseRev;
+    var snap = { rid: rid, key: key, scene: scene, wins: wins, body: JSON.stringify(payload),
+                 before: op && op.before ? JSON.parse(JSON.stringify(op.before)) : null,
+                 after: op && op.after ? JSON.parse(JSON.stringify(op.after)) : null,
+                 beforeMaster: op && op.beforeMaster ? JSON.parse(JSON.stringify(op.beforeMaster)) : null,
+                 afterMaster: op && op.afterMaster ? JSON.parse(JSON.stringify(op.afterMaster)) : null,
+                 label: (op && op.label) || '保存', silent: !!silent };
+    s._winSaveState = 'saving'; s._winSaveError = '';
+    _renderWinSaveState();
+    var run = _winSaveTail.then(function () { return _saveWindows(snap); });
     _winSaveTail = run.then(function () {}, function () {});
     return run;
 }
 
-async function _saveWindows(silent, snap) {
-    var btn = document.getElementById('winSaveBtn');
-    if (btn && !silent) { btn.classList.add('saving'); btn.textContent = '保存中...'; }
-    try {
-        var res = await fetch('/api/rooms/' + snap.rid + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: snap.body });
-        var json = await res.json();
-        if (json.success && _winCacheKey() !== snap.key) return;   // 排队/请求期间已切房间或切幕：这次回写作废
-        if (json.success) {
-            // 同步更新 s.rooms 内存中的 config，避免内存状态落后于服务器
-            var ridx = s.rooms.findIndex(function(r){ return r.id === snap.rid; });
-            if (ridx >= 0) {
-                var r = s.rooms[ridx];
-                var cfg = {};
-                try { cfg = typeof r.config === 'string' ? JSON.parse(r.config) : (r.config || {}); } catch(e3) { cfg = {}; }
-                // 【BugFix-20260402-v2】确保 A/B windows 独立引用
-                if (cfg.scenes && cfg.scenes.A && cfg.scenes.B && cfg.scenes.A.windows === cfg.scenes.B.windows) {
-                    cfg.scenes.A.windows = (cfg.scenes.A.windows || []).slice();
-                    cfg.scenes.B.windows = (cfg.scenes.B.windows || []).slice();
-                }
-                var curS = snap.scene;   // 回写发起时那一幕，不是"现在看着的那一幕"
-                cfg.scenes = cfg.scenes || {};
-                cfg.scenes[curS] = cfg.scenes[curS] || {};
-                cfg.scenes[curS].windows = snap.wins;
-                r.config = cfg;
-                // 【BugFix-20260402-v2】将 _winCache 同步为 config 中的独立副本
-                _setWinCache(cfg.scenes[curS].windows.slice());
-            }
-            // 不再补 doSyncRoom：PUT /windows 落库后服务端收敛点已按需通知设备。
-            // 要"不管有没有变都重推一遍 + 拿到设备数回执"，用「🔄 同步当前房间」按钮。
-            if (btn) { btn.textContent = silent ? '✅ 已自动同步' : '✅ 已保存并推送'; setTimeout(function(){ btn.textContent='💾 保存并推送'; btn.classList.remove('saving'); }, silent ? 1200 : 2000); }
+function _restoreWinOp(snap) {
+    var r = s.rooms.find(function(x) { return x.id === snap.rid; });
+    if (!r) return;
+    var cfg = {};
+    try { cfg = typeof r.config === 'string' ? JSON.parse(r.config) : (r.config || {}); } catch(e) { return; }
+    cfg.scenes = cfg.scenes || {};
+    cfg.scenes[snap.scene] = cfg.scenes[snap.scene] || {};
+    var roomWins = cfg.scenes[snap.scene].windows || [];
+    if (snap.before && JSON.stringify(roomWins) === JSON.stringify(snap.after)) {
+        cfg.scenes[snap.scene].windows = JSON.parse(JSON.stringify(snap.before));
+        if (snap.key === _winCacheKey()) {
+            _setWinCache(cfg.scenes[snap.scene].windows.slice());
+            if (s._selWin && !_getWinCache(cfg).some(function(w) { return w.id === s._selWin.id; })) s._selWin = null;
         }
-        else { alert('保存失败: ' + (json.error || ('HTTP ' + res.status))); if (btn) { btn.textContent='💾 保存并推送'; btn.classList.remove('saving'); } }
-    } catch(e) { alert('保存失败: ' + e.message); if (btn) { btn.textContent='💾 保存并推送'; btn.classList.remove('saving'); } }
+    }
+    if (snap.beforeMaster) cfg.scenes[snap.scene].master = JSON.parse(JSON.stringify(snap.beforeMaster));
+    r.config = cfg;
+    if (snap.key === _winCacheKey()) renderWinEditorFull();
+}
+
+async function _saveWindows(snap) {
+    var btn = document.getElementById('winSaveBtn');
+    var conflict = false;
+    if (btn && !snap.silent) { btn.classList.add('saving'); btn.textContent = '保存中...'; }
+    try {
+        var res = await fetch('/api/rooms/' + encodeURIComponent(snap.rid) + '/windows', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: snap.body });
+        var json = await res.json();
+        if (res.status === 409) conflict = true;
+        if (!json.success || !res.ok) throw new Error(json.error || ('HTTP ' + res.status));
+        var ridx = s.rooms.findIndex(function(r){ return r.id === snap.rid; });
+        if (ridx >= 0) {
+            var r = s.rooms[ridx], cfg = {};
+            try { cfg = typeof r.config === 'string' ? JSON.parse(r.config) : (r.config || {}); } catch(e3) { cfg = {}; }
+            cfg.scenes = cfg.scenes || {};
+            cfg.scenes[snap.scene] = cfg.scenes[snap.scene] || {};
+            cfg.scenes[snap.scene].windows = JSON.parse(JSON.stringify(snap.wins));
+            if (snap.afterMaster) cfg.scenes[snap.scene].master = snap.afterMaster;
+            r.config = cfg;
+        }
+        var current = s.rf === snap.rid;
+        s._winSaveState = 'saved'; s._winSaveError = '';
+        if (current) _renderWinSaveState();
+        if (json.config_rev) {
+            var room = s.rooms.find(function(r) { return r.id === snap.rid; });
+            if (room) room.config_rev = json.config_rev;
+            if (current) s._winBaseRev = json.config_rev;
+            if (typeof _winChannel !== 'undefined' && _winChannel) _winChannel.postMessage({ roomId: snap.rid });
+        }
+        if (btn) { btn.textContent = snap.silent ? '✅ 已自动同步' : '✅ 已保存并推送'; setTimeout(function(){ btn.textContent='💾 保存并推送'; btn.classList.remove('saving'); }, snap.silent ? 1200 : 2000); }
+        return true;
+    } catch(e) {
+        var current = s.rf === snap.rid;
+        if (conflict) {
+            try {
+                var fresh = await apiGet('/api/rooms/' + encodeURIComponent(snap.rid));
+                var idx = s.rooms.findIndex(function(r) { return r.id === snap.rid; });
+                if (idx >= 0 && fresh && !fresh.error) {
+                    s.rooms[idx].config = fresh.config;
+                    s.rooms[idx].config_rev = fresh.config_rev;
+                }
+                if (current) {
+                    _setWinCache(null); s._selWin = null;
+                    _winClearHistory();
+                    if (fresh && fresh.config_rev) s._winBaseRev = fresh.config_rev;
+                    if (s._windowEditorActive) renderWinEditorFull();
+                }
+            } catch(ignore) {}
+        } else _restoreWinOp(snap);
+        if (current) {
+            s._winSaveState = 'error'; s._winSaveError = snap.label + '失败：' + e.message;
+            _renderWinSaveState();
+        }
+        alert(snap.label + '失败：' + e.message + '，可刷新后重新编辑或点击「保存并推送」重试');
+        if (btn) { btn.textContent='💾 保存并推送'; btn.classList.remove('saving'); }
+        return false;
+    }
 }
 
 // 把预设库映射进"当前这一幕"。scope 省略 = 只映射房间视图上方选中的那个文件夹标签（s.f）；
@@ -7276,7 +7497,7 @@ function rr(e, id, oldName) {
     });
 }
 
-sp(s.p);
+sp(s.p, true);
 if (localStorage.getItem('xnavoff') === '1') toggleNav(true);   // 收起偏好跨刷新保留
 _bindPvDelegation('g');      // 素材网格
 _bindPvDelegation('pg');     // 预设素材网格

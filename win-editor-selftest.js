@@ -1,0 +1,55 @@
+const fs = require('fs');
+const src = fs.readFileSync(require('path').join(__dirname, 'public/index.html'), 'utf8').replace(/\r\n/g, '\n');
+function grab(name) {
+  const i = src.indexOf('function ' + name + '(');
+  if (i < 0) throw new Error('未找到 ' + name);
+  const start = src.slice(i - 6, i) === 'async ' ? i - 6 : i;
+  const eol = src.indexOf('\n', start);
+  if (src.slice(start, eol).trim().endsWith('}')) return src.slice(start, eol);
+  const j = src.indexOf('\n}\n', i);
+  return src.slice(start, j + 2);
+}
+const names = ['_winCacheKey', '_clampWinGeom', '_winClearHistory', '_winHistoryKey', '_winRemember', '_winRestoreHistory', 'undoWin', 'redoWin', 'copyWin', 'pasteWin', '_winLayer', '_winAlign', '_winDistribute', 'selWin'];
+const historyVars = src.match(/^var _winUndo = .*$/m)[0];
+const code = 'var _designW=1920,_designH=1080,_viewX=0,_viewY=0,_viewW=1920,_viewH=1080;\n' + historyVars + '\n' + names.map(grab).join('\n');
+let pass = 0, fail = 0;
+function eq(label, got, want) {
+  if (JSON.stringify(got) === JSON.stringify(want)) { pass++; console.log('  ok  ' + label); }
+  else { fail++; console.log('  XX  ' + label + '\n      got  ' + JSON.stringify(got) + '\n      want ' + JSON.stringify(want)); }
+}
+const cfg = { scenes: { A: { windows: [
+  { id: 'a', name: '一', x: 0, y: 0, width: 320, height: 180, zIndex: 1 },
+  { id: 'b', name: '二', x: 400, y: 100, width: 320, height: 180, zIndex: 2 },
+  { id: 'c', name: '三', x: 800, y: 200, width: 320, height: 180, zIndex: 3 }
+] }, B: { windows: [] } } };
+const s = { rf: 'room_1', _curScene: 'A', _winKey: 'room_1|A', _winCache: JSON.parse(JSON.stringify(cfg.scenes.A.windows)), _selWin: null, rooms: [{ id: 'room_1', config: cfg }] };
+s._selWin = Object.assign({}, s._winCache[0]);
+let saves = 0, renders = 0;
+const box = {};
+new Function('s', 'window', '_loadRoomCfg', '_getWinCache', '_setWinCache', '_winKind', 'renderWinEditorFull', 'autoSyncWinConfig', 'alert', 'box',
+  code + '\nObject.assign(box,{clamp:_clampWinGeom,clear:_winClearHistory,undo:undoWin,redo:redoWin,copy:copyWin,paste:pasteWin,layer:_winLayer,align:_winAlign,distribute:_winDistribute,remember:_winRemember,select:selWin});')
+  (s, {}, () => cfg, () => s._winCache, w => { s._winCache = w; s._winKey = 'room_1|A'; }, () => 'material', () => { renders++; }, () => { saves++; }, m => { throw Error(m); }, box);
+eq('越界几何被收回调内', box.clamp({ x: -50, y: 9999, width: 9999, height: 1 }), { x: 0, y: 1016, width: 1920, height: 64 });
+s._winCache = null; s._winKey = ''; box.select('a');
+eq('空缓存点击窗口从当前幕恢复', [s._winCache.length, s._selWin && s._selWin.id], [3, 'a']);
+box.copy(); box.paste();
+eq('复制粘贴生成新 ID 且偏移', [s._winCache.length, s._winCache[3].id !== 'a', s._winCache[3].name, s._winCache[3].x], [4, true, '一 副本', 32]);
+box.undo();
+eq('撤销粘贴', [s._winCache.length, saves > 0], [3, true]);
+box.redo();
+eq('重做粘贴', s._winCache.length, 4);
+var pastedId = s._winCache.find(w => w.name === '一 副本').id;
+s._selWin = Object.assign({}, s._winCache.find(w => w.id === 'a')); box.layer('top');
+eq('置顶排到最末', s._winCache.map(w => w.id), ['b', 'c', pastedId, 'a']);
+s._selWin = Object.assign({}, s._winCache.find(w => w.id === 'a')); box.layer('bottom');
+eq('置底排到最前', s._winCache[0].id, 'a');
+s._selWin = Object.assign({}, s._winCache[0]); box.align('right');
+eq('右齐不越界', s._winCache[0].x + s._winCache[0].width, 1920);
+s._winCache = s._winCache.slice(0, 3); s._winCache[0].x = 0; s._winCache[1].x = 400; s._winCache[2].x = 800; s._selWin = Object.assign({}, s._winCache[0]); box.distribute();
+eq('三窗水平等距', [s._winCache[0].x, s._winCache[1].x, s._winCache[2].x], [0, 400, 800]);
+box.copy(); box.paste(); box.undo();
+var beforeClear = s._winCache.length;
+box.clear(); box.undo(); box.redo();
+eq('切换房间或幕后清空撤销重做', s._winCache.length, beforeClear);
+console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败');
+process.exit(fail ? 1 : 0);

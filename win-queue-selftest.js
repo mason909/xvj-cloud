@@ -14,7 +14,7 @@ function grab(name) {
   if (j < 0) throw new Error('未找到 ' + name + ' 结尾');
   return src.slice(start, j + 2);
 }
-const names = ['_winCacheKey', '_setWinCache', '_getWinCache', 'flushAutoSync', 'saveWindows', '_saveWindows'];
+const names = ['_winCacheKey', '_setWinCache', '_getWinCache', '_restoreWinOp', 'flushAutoSync', 'saveWindows', '_saveWindows'];
 // 队列的两个模块级状态自己造（_winSaveTail 是尾巴，_autoSyncTimer 用来模拟"防抖里还压着一次编辑"）
 const code = 'var _autoSyncTimer = null;\nvar _winSaveTail = Promise.resolve();\n' + names.map(grab).join('\n');
 
@@ -27,34 +27,41 @@ const eq = (label, got, want) => {
 const tick = () => new Promise(r => setTimeout(r, 0));
 
 /** 造一个只有队列逻辑的沙箱：假 fetch 记录每次请求，何时成功由测试说了算 */
+function cfgOf(winsA, winsB) {
+  return { scenes: { A: { windows: winsA, master: { brightness: 1 } }, B: { windows: winsB || [] } } };
+}
+function cfgStr(winsA, winsB) {
+  return JSON.stringify({ scenes: { A: { windows: winsA, master: { brightness: 1 } }, B: { windows: winsB || [] } } });
+}
 function mkEnv() {
   const h = { sent: [], alerts: [], cleared: 0 };   // sent 的顺序就是请求真正抵达服务端的顺序
-  const cfgOf = (winsA, winsB) => JSON.stringify({
-    scenes: { A: { windows: winsA, master: { brightness: 1 } }, B: { windows: winsB || [] } }
-  });
   const s = {
     rf: 'room_1', _curScene: 'A',
     rooms: [{ id: 'room_1', config: cfgOf([{ id: 'w1', name: '一' }]) },
             { id: 'room_2', config: cfgOf([{ id: 'w9', name: '别间的' }]) }],
-    _winCache: null, _winKey: null, _selWin: null
+    _winCache: null, _winKey: null, _selWin: null, _winBaseRev: 'room_1_rev'
   };
   const fetch = function (url, init) {
     const rec = { url, body: JSON.parse(init.body), live: init.body.includes('"live":true') };
     h.sent.push(rec);
     return new Promise(function (res) {
       // 何时"服务端回话"由测试决定 —— 要的就是能把第一条按住、看第二条会不会抢跑
-      rec.resolve = function (ok, err) {
-        res({ status: ok ? 200 : 500,
-              json: () => Promise.resolve(ok ? { success: true } : { success: false, error: err }) });
+      rec.resolve = function (ok, err, status, extra) {
+        res({ status: status || (ok ? 200 : 500), ok: ok,
+              json: () => Promise.resolve(Object.assign(ok ? { success: true } : { success: false, error: err }, extra || {})) });
       };
     });
   };
   const box = {};
-  new Function('h', 's', 'document', 'fetch', 'alert', 'clearTimeout',
+  const apiGet = function () {
+    return Promise.resolve({ config: cfgOf([{ id: 'fresh', name: '最新' }]), config_rev: 'fresh_rev' });
+  };
+  new Function('h', 's', 'document', 'fetch', 'alert', 'clearTimeout', 'renderWinEditorFull', '_renderWinSaveState', 'apiGet', '_winClearHistory',
     code + '\nObject.assign(h,{s:s,saveWindows:saveWindows,_saveWindows:_saveWindows,flushAutoSync:flushAutoSync,'
       + 'setTimer:function(v){_autoSyncTimer=v;},tail:function(){return _winSaveTail;}});'
-  )(h, s, { getElementById: () => null }, fetch, msg => h.alerts.push(String(msg)), () => { h.cleared++; });
+  )(h, s, { getElementById: () => null }, fetch, msg => h.alerts.push(String(msg)), () => { h.cleared++; }, () => {}, () => {}, apiGet, () => { h.historyCleared = (h.historyCleared || 0) + 1; });
   h.cfgOf = cfgOf;
+  h.cfgStr = cfgStr;
   return h;
 }
 
@@ -100,8 +107,36 @@ function mkEnv() {
     E.sent[0].resolve(true);
     await p;
     eq('载荷按发起时那一间定格，不是切走后的新房间', E.sent[0].body.windows[0].id, 'w1');
-    eq('被切走的这次不回写内存（room_2 的 config 仍是列表缓存原样）', s.rooms[1].config.includes('w9'), true);
+    eq('被切走的这次不回写内存（room_2 的 config 仍是列表缓存原样）', JSON.stringify(s.rooms[1].config).includes('w9'), true);
     eq('也不把 room_1 的窗口塞进当前缓存', s._winCache, null);
+  }
+
+  console.log('跨房间保存回包隔离:');
+  {
+    const E = mkEnv(), s = E.s;
+    const p = E.saveWindows(true);
+    s.rf = 'room_2'; s._winBaseRev = 'room_2_rev'; s._winKey = null; s._winCache = null;
+    await tick(); E.sent[0].resolve(true, null, 200, { config_rev: 'room_1_new_rev' }); await p;
+    eq('旧房间保存成功不覆盖新房间基线版本', s._winBaseRev, 'room_2_rev');
+    eq('旧房间自己的版本仍会更新', s.rooms[0].config_rev, 'room_1_new_rev');
+  }
+  {
+    const E = mkEnv(), s = E.s;
+    const p = E.saveWindows(false);
+    s.rf = 'room_2'; s._winBaseRev = 'room_2_rev'; s._winKey = 'room_2|A';
+    s._winCache = [{ id: 'w9', name: '别间的' }];
+    await tick(); E.sent[0].resolve(false, '版本冲突', 409); await p;
+    eq('旧房间冲突不清掉新房间缓存', s._winCache.map(w => w.id), ['w9']);
+    eq('旧房间冲突不清掉新房间撤销历史', E.historyCleared || 0, 0);
+    eq('旧房间冲突不覆盖新房间基线版本', s._winBaseRev, 'room_2_rev');
+  }
+  {
+    const E = mkEnv(), s = E.s;
+    const p = E.saveWindows(false);
+    await tick(); E.sent[0].resolve(false, '版本冲突', 409); await p;
+    eq('当前房间冲突时清缓存并加载最新版', s._winCache, null);
+    eq('当前房间冲突时清撤销历史', E.historyCleared, 1);
+    eq('当前房间冲突时更新基线版本', s._winBaseRev, 'fresh_rev');
   }
 
   console.log('flushAutoSync:');
@@ -130,6 +165,95 @@ function mkEnv() {
     eq('无房间 → 一个请求都不发', E.sent.length, 0);
     await E.flushAutoSync();
     eq('无房间时 flush 也不炸', E.sent.length, 0);
+  }
+
+  console.log('新增/删除失败回滚:');
+  {
+    const E = mkEnv(), s = E.s;
+    const before = s._winCache = [{ id: 'w1', name: '一' }];
+    const after = before.concat([{ id: 'w2', name: '二' }]);
+    s._winKey = 'room_1|A';
+    s._winCache = after;
+    s.rooms[0].config = E.cfgOf(after);    const p = E.saveWindows(false, { before, after, label: '添加窗口' });
+    await tick();
+    E.sent[0].resolve(false, '断网');
+    eq('失败返回 false，调用方知道没存上', await p, false);
+    eq('新增失败撤销幽灵窗口', s._winCache.map(w => w.id), ['w1']);
+    eq('失败状态保留，供界面提示重试', s._winSaveState, 'error');
+  }
+  {
+    const E = mkEnv(), s = E.s;
+    const before = s._winCache = [{ id: 'w1', name: '一' }, { id: 'w2', name: '二' }];
+    const after = [{ id: 'w1', name: '一' }];
+    s._winKey = 'room_1|A'; s._winCache = after;
+    s.rooms[0].config = E.cfgOf(after);    const p = E.saveWindows(false, { before, after, label: '删除窗口' });
+    await tick();
+    E.sent[0].resolve(false, '断网');
+    await p;
+    eq('删除失败恢复被删窗口', s._winCache.map(w => w.id), ['w1', 'w2']);
+  }
+
+  console.log('保存成功不覆盖排队期间的新编辑:');
+  {
+    const E = mkEnv(), s = E.s;
+    const p1 = E.saveWindows(true);
+    s._winCache[0].name = '更新';
+    const p2 = E.saveWindows(true);
+    await tick(); E.sent[0].resolve(true); await p1;
+    eq('第一条回写不把第二条的缓存覆盖回旧值', s._winCache[0].name, '更新');
+    await tick(); E.sent[1].resolve(true); await p2;
+  }
+
+  console.log('失败回滚按入队快照且不误伤后续编辑:');
+  {
+    const E = mkEnv(), s = E.s;
+    const before = [{ id: 'w1', name: '一' }];
+    const after = [{ id: 'w1', name: '二' }];
+    s._winKey = 'room_1|A'; s._winCache = after;
+    s.rooms[0].config = E.cfgOf(after);
+    const p = E.saveWindows(false, { before, after, label: '编辑窗口' });
+    after[0].name = '三'; before[0].name = '零';   // 调用方后来复用了这两份数组
+    s.rooms[0].config = E.cfgOf([{ id: 'w1', name: '二' }]);
+    await tick(); E.sent[0].resolve(false, '断网'); await p;
+    eq('回滚用入队时的 before，不受之后可变引用影响', s._winCache[0].name, '一');
+    eq('回滚结果同步回房间配置', s.rooms[0].config.scenes.A.windows[0].name, '一');
+  }
+  {
+    const E = mkEnv(), s = E.s;
+    const before = [{ id: 'w1', name: '一' }];
+    const after = [{ id: 'w1', name: '二' }];
+    s._winKey = 'room_1|A'; s._winCache = after;
+    s.rooms[0].config = E.cfgOf(after);
+    const p = E.saveWindows(false, { before, after, label: '编辑窗口' });
+    s._winCache[0].name = '三';
+    await tick(); E.sent[0].resolve(false, '断网'); await p;
+    eq('后续编辑直接复用缓存时，回滚不误删新内容', s._winCache[0].name, '三');
+    eq('后续编辑仍在房间配置里', s.rooms[0].config.scenes.A.windows[0].name, '三');
+  }
+  {
+    const E = mkEnv(), s = E.s;
+    const before = [{ id: 'w1', name: '一' }];
+    const after = [{ id: 'w1', name: '二' }];
+    s._winKey = 'room_1|A'; s._winCache = after;
+    s.rooms[0].config = E.cfgOf(after);    const p = E.saveWindows(false, { before, after, label: '编辑窗口' });
+    const newer = [{ id: 'w1', name: '排队期间的新编辑' }];
+    s._winCache = newer; s.rooms[0].config = E.cfgOf(newer);
+    await tick(); E.sent[0].resolve(false, '断网'); await p;
+    eq('服务端仍不是 after 时不回滚，保护排队期间的新编辑', s._winCache[0].name, '排队期间的新编辑');
+    eq('房间配置也保留新编辑', s.rooms[0].config.scenes.A.windows[0].name, '排队期间的新编辑');
+  }
+  {
+    const E = mkEnv(), s = E.s;
+    const before = [{ id: 'w1', name: '一' }];
+    const after = [{ id: 'w1', name: '二' }];
+    s._winKey = 'room_1|A'; s._winCache = after;
+    s.rooms[0].config = E.cfgOf(after);    const p = E.saveWindows(false, { before, after, label: '编辑窗口' });
+    s.rf = 'room_2'; s._winKey = 'room_2|A';
+    s._winCache = [{ id: 'w9', name: '别间的' }];
+    s.rooms[1].config = E.cfgOf(s._winCache);
+    await tick(); E.sent[0].resolve(false, '断网'); await p;
+    eq('失败发生在旧房间，不污染当前房间缓存', s._winCache.map(w => w.id), ['w9']);
+    eq('旧房间自己的配置正常回滚', s.rooms[0].config.scenes.A.windows[0].name, '一');
   }
 
   console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败');

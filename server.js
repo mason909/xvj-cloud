@@ -4237,6 +4237,14 @@ ensureTable('rooms', `CREATE TABLE IF NOT EXISTS rooms (
   UNIQUE KEY unique_room (store_name, name)
 )`);
 
+function roomConfigRev(row) {
+  return sha256(row && row.config != null ? (typeof row.config === 'string' ? row.config : JSON.stringify(row.config)) : '');
+}
+function withRoomRev(row) {
+  row.config_rev = roomConfigRev(row);
+  return row;
+}
+
 // 【S-04f】 获取房间列表
 app.get('/api/rooms', (req, res) => {
   const store = req.query.store;
@@ -4245,7 +4253,7 @@ app.get('/api/rooms', (req, res) => {
   if (store) { sql += ' WHERE store_name = ?'; params.push(store); }
   db.query(sql, params, (err, results) => {
     if (err) return res.status(500).json({error:err.message});
-    res.json(results);
+    res.json(results.map(withRoomRev));
   });
 });
 
@@ -4255,7 +4263,8 @@ app.get('/api/rooms/:id', (req, res) => {
   db.query('SELECT * FROM rooms WHERE id = ?', [id], (err, results) => {
     if (err) return res.status(500).json({error:err.message});
     if (results.length === 0) return res.status(404).json({error:'Room not found'});
-    res.json(results[0]);
+    res.set('ETag', '"' + roomConfigRev(results[0]) + '"');
+    res.json(withRoomRev(results[0]));
   });
 });
 
@@ -4290,7 +4299,7 @@ app.post('/api/rooms', (req, res) => {
 
 // 【S-04i】 更新房间（PUT /api/rooms/:id，支持 scenes 合并保护）
 app.put('/api/rooms/:id', (req, res) => {
-  const { name, config } = req.body;
+  const { name, config, baseRev } = req.body;
   const id = req.params.id;
   var updates = [];
   var values = [];
@@ -4302,6 +4311,9 @@ app.put('/api/rooms/:id', (req, res) => {
       if (errDb) return res.status(500).json({ error: errDb.message });
       if (!rowsDb || rowsDb.length === 0) return res.status(404).json({ error: '房间不存在' });
 
+      if (baseRev && baseRev !== roomConfigRev(rowsDb[0])) {
+        return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试', config_rev: roomConfigRev(rowsDb[0]) });
+      }
       var existingConfig = parseRoomConfig(rowsDb[0].config);
       var roomName = rowsDb[0].name;
       var targetName = (name !== undefined && name !== roomName) ? name : null;
@@ -4318,15 +4330,20 @@ app.put('/api/rooms/:id', (req, res) => {
       if (targetName) { updates.push('name=?'); values.push(targetName); }
       updates.push('config=?'); values.push(newCfgStr);
       values.push(id);
-      db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?', values, (err) => {
+      var whereRev = baseRev ? ' AND config<=>?' : '';
+      if (baseRev) values.push(rowsDb[0].config);
+      db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?' + whereRev, values, (err, result) => {
         if (err) {
           if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
           return res.status(500).json({ error: err.message });
         }
+        if (baseRev && (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config)))) {
+          return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试' });
+        }
         logAction('update', 'room', { id, name: targetName || roomName });
         // 落库后由收敛点判定"是否真变了 / 该发哪条命令"，前端不再补 sync（见 notifyRoomConfigChanged）
         notifyRoomConfigChanged(id, rowsDb[0].config, newCfgStr, 'PUT /rooms');
-        res.json({ success: true });
+        res.json({ success: true, config_rev: roomConfigRev({ config: newCfgStr }) });
       });
     });
     return;
@@ -4346,13 +4363,18 @@ app.put('/api/rooms/:id', (req, res) => {
   });
 });
 // 【S-04b】 更新房间窗口配置（快捷接口，按幕保存）
+function validWindowGeometry(w) {
+  return ['x', 'y', 'width', 'height'].every(function(k) {
+    return Number.isInteger(w[k]) && w[k] >= (k === 'width' || k === 'height' ? 64 : 0) && w[k] <= 7680;
+  });
+}
 // PUT /api/rooms/:id/windows  body: { windows, sceneId:'A'|'B', master?:{brightness}, live?:true }
 //   写入 rooms.config.scenes[sceneId].windows（整幕覆盖），master 传了就 clamp 到 [0,1]。
 //   推送分两条路：live=true（编辑器拖动中）只发轻量 update_windows，不记操作日志；
 //   非 live（保存/增删窗口/改总亮度）走 notifyRoomConfigChanged 收敛点 —— 同样发 update_windows，
 //   但若映射也变了则升级为 sync_room_materials，且指纹没变时一条都不发。
 app.put('/api/rooms/:id/windows', (req, res) => {
-  const { windows, sceneId, master, live } = req.body;   // sceneId: 'A' 或 'B'; master: { brightness } 场景总亮度; live: true=编辑器实时预览轻推
+  const { windows, sceneId, master, live, baseRev } = req.body;   // sceneId: 'A' 或 'B'; master: { brightness } 场景总亮度; live: true=编辑器实时预览轻推
   const id = req.params.id;
 
   if (!Array.isArray(windows)) {
@@ -4363,10 +4385,16 @@ app.put('/api/rooms/:id/windows', (req, res) => {
     if (!w || typeof w !== 'object' || !w.id || !w.name) {
       return res.status(400).json({ error: 'windows 数组元素必须是对象，且必须包含 id 和 name 字段' });
     }
+    if (!validWindowGeometry(w)) {
+      return res.status(400).json({ error: '窗口坐标必须是 0~7680 的整数，宽高必须是 64~7680 的整数' });
+    }
   }
   db.query('SELECT config FROM rooms WHERE id = ?', [id], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!rows || rows.length === 0) return res.status(404).json({ error: '房间不存在' });
+    if (baseRev && baseRev !== roomConfigRev(rows[0])) {
+      return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重新编辑', config_rev: roomConfigRev(rows[0]) });
+    }
     const existingConfig = parseRoomConfig(rows[0].config);
     if (!isPlainObject(existingConfig.scenes)) {
       // 旧数据：初始化 scenes 结构
@@ -4392,8 +4420,12 @@ app.put('/api/rooms/:id/windows', (req, res) => {
       const mb = parseFloat(master.brightness);
       if (!isNaN(mb)) existingConfig.scenes[targetScene].master = { brightness: Math.min(1, Math.max(0, mb)) };
     }
-    db.query('UPDATE rooms SET config=? WHERE id=?', [JSON.stringify(existingConfig), id], (err2) => {
+    const newConfigStr = JSON.stringify(existingConfig);
+    db.query('UPDATE rooms SET config=? WHERE id=? AND config<=>?', [newConfigStr, id, rows[0].config], (err2, result) => {
       if (err2) return res.status(500).json({ error: err2.message });
+      if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && newConfigStr === rows[0].config))) {
+        return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重新编辑', config_rev: roomConfigRev(rows[0]) });
+      }
       // live 轻推不记操作日志（拖动期间每350ms一次，避免刷屏）
       if (!live) logAction('update_windows', 'room', { id, scene: targetScene, windows });
 
@@ -4413,7 +4445,7 @@ app.put('/api/rooms/:id/windows', (req, res) => {
         notifyRoomConfigChanged(id, rows[0].config, existingConfig, 'PUT /windows');
       }
 
-      res.json({ success: true, scene: targetScene, windows });
+      res.json({ success: true, scene: targetScene, windows, config_rev: roomConfigRev({ config: newConfigStr }) });
     });
   });
 });

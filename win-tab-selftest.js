@@ -4,13 +4,15 @@ const fs = require('fs');
 const src = fs.readFileSync(require('path').join(__dirname, 'public/index.html'), 'utf8').replace(/\r\n/g, '\n');
 
 function grab(name) {
-  const i = src.indexOf('function ' + name + '(');
-  if (i < 0) throw new Error('未找到 ' + name);
-  const eol = src.indexOf('\n', i);
-  if (src.slice(i, eol).trim().endsWith('}')) return src.slice(i, eol);
+  const m = new RegExp('^(async )?function ' + name + '\\(', 'm').exec(src);
+  if (!m) throw new Error('未找到 ' + name);
+  const i = m.index;
+  const start = m[1] ? i : i;
+  const eol = src.indexOf('\n', start);
+  if (src.slice(start, eol).trim().endsWith('}')) return src.slice(start, eol);
   const j = src.indexOf('\n}\n', i);
   if (j < 0) throw new Error('未找到 ' + name + ' 结尾');
-  return src.slice(i, j + 2);
+  return src.slice(start, j + 2);
 }
 
 const code = grab('_winKind') + '\n' + grab('setWinTab') + '\n' + grab('addWin');
@@ -31,7 +33,11 @@ function mkEnv(winTab, curScene, wins) {
   const env = {
     s: s,
     _loadRoomCfg: function () { return cfg; },
+    flushAutoSync: function () { return Promise.resolve(); },
+    saveWindows: function () { h.puts.push({ url: '/queued', body: {} }); return Promise.resolve(true); },
     _setWinCache: function (w) { s._winCache = w; },
+    _getWinCache: function (c) { return c.scenes[s._curScene].windows; },
+    _winRemember: function () {},
     renderWinEditorFull: function () { h.renders++; },
     fetch: function (url, o) { h.puts.push({ url: url, body: JSON.parse(o.body) }); return Promise.resolve({ ok: true, json: function () { return Promise.resolve({ success: true }); } }); },
     alert: function (m) { throw new Error('不该弹窗: ' + m); },
@@ -44,10 +50,10 @@ function mkEnv(winTab, curScene, wins) {
     _viewW: 1920,
     _viewH: 1080
   };
-  new Function('s', '_loadRoomCfg', '_setWinCache', 'renderWinEditorFull', 'fetch', 'alert', 'window', '_designW', '_designH', '_viewX', '_viewY', '_viewW', '_viewH', 'box',
+  new Function('s', '_loadRoomCfg', '_setWinCache', '_getWinCache', '_winRemember', 'renderWinEditorFull', 'fetch', 'alert', 'window', '_designW', '_designH', '_viewX', '_viewY', '_viewW', '_viewH', 'flushAutoSync', 'saveWindows', 'box',
     'var _winTab;\n' + code + '\nObject.assign(box,{kind:_winKind,setTab:setWinTab,add:addWin});')
-    (env.s, env._loadRoomCfg, env._setWinCache, env.renderWinEditorFull, env.fetch, env.alert, env.window, env._designW, env._designH,
-     env._viewX, env._viewY, env._viewW, env._viewH, box);
+    (env.s, env._loadRoomCfg, env._setWinCache, env._getWinCache, env._winRemember, env.renderWinEditorFull, env.fetch, env.alert, env.window, env._designW, env._designH,
+     env._viewX, env._viewY, env._viewW, env._viewH, env.flushAutoSync, env.saveWindows, box);
   box.s = s; box.cfg = cfg;
   return box;
 }
@@ -95,12 +101,13 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       { id: 'c', name: '点歌屏3', content: { type: 'HDMI' } },
       { id: 'd', name: '新窗口9', content: { type: 'SCENE_A' } }
     ]);
-    box.add();
+    await box.add();
     await tick();
     const w = box.s._winCache[box.s._winCache.length - 1];
     eq('类型固定 HDMI 且默认模式1（与当前幕无关）', w.content, { type: 'HDMI', mode: 1 });
     eq('名字接着同类最大编号（点歌屏4；「点歌机」无编号、素材窗的 9 不参与）', w.name, '点歌屏4');
-    eq('只落当前幕、带 sceneId', [box.cfg.scenes.A.windows.length, box.cfg.scenes.B.windows.length, h.puts[0].body.sceneId], [5, 0, 'A']);
+    eq('只落当前幕、带 sceneId', [box.cfg.scenes.A.windows.length, box.cfg.scenes.B.windows.length, box.cfg.scenes.A.windows[4].name], [5, 0, '点歌屏4']);
+    eq('走统一保存队列，不再自行 fetch', h.puts[0].url, '/queued');
     eq('新窗被选中', box.s._selWin && box.s._selWin.name, '点歌屏4');
   }
 
@@ -111,21 +118,41 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       { id: 'b', name: '新窗口2', content: { type: 'SCENE_B' } },
       { id: 'c', name: '点歌屏7', content: { type: 'HDMI' } }
     ]);
-    box.add();
+    await box.add();
     await tick();
     const w = box.s._winCache[box.s._winCache.length - 1];
     eq('B 幕建 SCENE_B 且默认跟随墙板', w.content, { type: 'SCENE_B', follow: true });
     eq('名字接着 新窗口N 编号（点歌屏7 不参与）', w.name, '新窗口3');
-    eq('落 B 幕', [box.cfg.scenes.B.windows.length, h.puts[0].body.sceneId], [4, 'B']);
+    eq('落 B 幕', [box.cfg.scenes.B.windows.length, box.cfg.scenes.B.windows[3].name], [4, '新窗口3']);
   }
 
   console.log('+ 添加（素材窗卡、A 幕、无存量同名前缀）:');
   {
     mkEnv('material', 'A', []);
-    box.add();
+    await box.add();
     await tick();
     const w = box.s._winCache[0];
     eq('A 幕 SCENE_A，首个新窗口1', [w.content.type, w.name], ['SCENE_A', '新窗口1']);
+  }
+
+  console.log('启动恢复客户管理页:');
+  {
+    const s = { p: 'devices' };
+    const els = { pm: { style: {} }, pd: { style: {} }, title: {} };
+    let loads = 0;
+    const doc = {
+      querySelectorAll: function () { return []; },
+      getElementById: function (id) { return els[id] || (els[id] = { style: {} }); }
+    };
+    const pages = ['materials', 'devices'];
+    const pageMap = { materials: { el: 'pm', title: '素材管理' }, devices: { el: 'pd', title: '客户管理' } };
+    new Function('s', '_PAGES', '_PAGE_MAP', 'document', 'localStorage', 'flushAutoSync', '_syncWindowOverlays', 'ub', 'ld', 'lr', 'pd', 'setInterval', 'clearInterval', 'box',
+      grab('sp') + '\nbox.sp=sp;')
+      (s, pages, pageMap, doc, { setItem: function () {}, getItem: function () { return ''; } }, function () {}, function () {}, function () {}, function () { loads++; }, function () { loads++; }, function () {}, function () { return 1; }, function () {}, box);
+    box.sp('devices');
+    eq('点击当前页不重复初始化', loads, 0);
+    box.sp('devices', true);
+    eq('启动恢复当前页时强制渲染', loads, 2);
   }
 
   console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败');
