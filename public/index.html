@@ -127,6 +127,12 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 #dropVeil .box{background:#1a1a1a;border:2px dashed #4a9eff;border-radius:12px;padding:26px 34px;color:#dbe9ff;font-size:var(--fs-title);box-shadow:0 20px 60px rgba(0,0,0,.6);text-align:center}
 #dropVeil .sub{color:#8d8d8d;font-size:var(--fs-dense);margin-top:8px}
 .mm-grid>.empty{grid-column:1/-1}
+.material-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px;padding:10px 12px;background:#242424;border:1px solid #333;border-radius:8px;color:#999;font-size:var(--fs-dense)}
+.material-tools label{display:flex;align-items:center;gap:6px;min-width:0}
+.material-tools input,.material-tools select{min-height:var(--tap);background:#2a2a2a;color:#ddd;border:1px solid #3a3a3a;border-radius:4px;padding:5px 8px;font:inherit;min-width:0}
+.material-tools input{width:clamp(160px,24vw,280px)}
+.material-tools input:focus,.material-tools select:focus{outline:none;border-color:#e94560}
+.material-result-count{margin-left:auto;color:#888}
 .device-card{background:#242424;border-radius:10px;padding:16px;border:1px solid #333;margin-bottom:16px}
 .device-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px}
 .device-header span{word-break:break-all}
@@ -495,6 +501,12 @@ body.nav-off .brand-name{display:inline}
 <span id="folder-info-note" style="color:#888;margin-left:10px"></span>
 <span style="color:#666;margin-left:10px;font-size:var(--fs-meta)">· 文件可直接拖进本页上传</span>
 </div>
+<div class="material-tools" role="search">
+<label>搜索 <input id="materialSearch" type="search" placeholder="搜索当前文件夹" oninput="setMaterialQuery(this.value)"></label>
+<label>排序 <select id="materialSort" onchange="setMaterialSort(this.value)"><option value="newest">最新上传</option><option value="name-asc">名称 A→Z</option><option value="name-desc">名称 Z→A</option></select></label>
+<label>显示 <select id="materialFilter" onchange="setMaterialFilter(this.value)"><option value="all">全部素材</option><option value="preset">已复制到预设</option><option value="unpreset">未复制到预设</option></select></label>
+<span class="material-result-count" id="materialResultCount"></span>
+</div>
 <div class="grid" id="g"></div>
 </div>
 <div id="pd" style="display:none">
@@ -812,7 +824,11 @@ function escJsA(s) {
 async function apiCall(url, opts) {
     var res = await fetch(url, opts);
     var json = await res.json().catch(function() { return {}; });
-    if (!res.ok || json.success !== true) throw new Error(json.error || ('HTTP ' + res.status));
+    if (!res.ok || json.success !== true) {
+        var err = new Error(json.error || ('HTTP ' + res.status));
+        err.status = res.status;
+        throw err;
+    }
     return json;
 }
 /** POST 一发空/给定 body 的写请求（授权、废止、同步这类没有参数的动作接口） */
@@ -1072,6 +1088,10 @@ var s = {
     pm: [],      // 预设素材列表：房间工作台的「已映射素材」按 id 在这里查名字，不能只在素材页加载
     ds: [],
     selected: [],
+    _materialQuery: '',
+    _materialSort: 'newest',
+    _materialFilter: 'all',
+    _uploading: false,
     stores: asList(lsJson('xstores', [])),
     df: null,
     rf: null,
@@ -1217,6 +1237,13 @@ async function pd() {
     } catch (e) {}
 }
 
+function _pruneMaterialSelection() {
+    var valid = new Set((s.ms || []).map(function(x) { return x.id; }));
+    var before = s.selected.length;
+    s.selected = s.selected.filter(function(id) { return valid.has(id); });
+    if (s.p === 'materials' && before !== s.selected.length) ub('materials');
+}
+
 function ub(p) {
     var b = document.getElementById('btns');
     if (p === 'materials') {
@@ -1239,6 +1266,7 @@ async function lm() {
     s._lastLmCallId = callId;
     try {
         s.ms = asList(await apiGet('/api/materials'));
+        _pruneMaterialSelection();
         // 预设素材用于素材卡上的「预设」标记
         s.pm = asList(await apiGet('/api/preset/materials'));
         // 所有房间：删除素材时要按房间清理映射
@@ -1322,14 +1350,32 @@ function sf(f) {
     document.getElementById('folder-info-note').innerText = (note || '无备注') + ' (' + count + '个)';
 }
 
+function setMaterialQuery(value) { s._materialQuery = String(value || ''); rm(); }
+function setMaterialSort(value) { s._materialSort = value || 'newest'; rm(); }
+function setMaterialFilter(value) { s._materialFilter = value || 'all'; rm(); }
+
 function rm() {
     var g = document.getElementById('g');
-    var l = s.ms.filter(function(x) { return x.folder === s.f; });
+    var ps = _presetUrlSet();
+    var query = String(s._materialQuery || '').trim().toLowerCase();
+    var all = s.ms.filter(function(x) { return x.folder === s.f; });
+    var l = all.filter(function(x) {
+        if (query && String(x.filename || x.name || '').toLowerCase().indexOf(query) < 0) return false;
+        var preset = ps.has(x.url);
+        return s._materialFilter === 'preset' ? preset : (s._materialFilter === 'unpreset' ? !preset : true);
+    });
+    l.sort(function(a, b) {
+        var an = String(a.filename || a.name || '').localeCompare(String(b.filename || b.name || ''), 'zh-CN');
+        if (s._materialSort === 'name-asc') return an;
+        if (s._materialSort === 'name-desc') return -an;
+        return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+    });
+    var countEl = document.getElementById('materialResultCount');
+    if (countEl) countEl.textContent = '显示 ' + l.length + ' / ' + all.length + ' 个';
     if (l.length === 0) {
-        g.innerHTML = '<div class="empty">暂无素材（' + esc(s.f) + ' 文件夹）<br>把文件拖进本页任意位置即可上传</div>';
+        g.innerHTML = '<div class="empty">' + (all.length ? '没有符合筛选条件的素材' : '暂无素材（' + esc(s.f) + ' 文件夹）') + '<br>把文件拖进本页任意位置即可上传</div>';
         return;
     }
-    var ps = _presetUrlSet();
     var h = '';
     l.forEach(function(x) {
         var sel = s.selected.includes(x.id);
@@ -1401,21 +1447,28 @@ function pv(u, t, th) {
 
 function ul(files) {
     if (!files.length) return;
+    if (s._uploading) { alert('已有上传任务正在进行，请等待完成后再试'); return; }
     var folder = s.f;
     var total = files.length;
     var completed = 0;
+    var failed = [];
+    s._uploading = true;
     document.getElementById('up').style.display = 'block';
     var pf = document.getElementById('pf');
     var pt = document.getElementById('pt');
-    
+
+    function finish() {
+        s._uploading = false;
+        document.getElementById('fi').value = '';
+        document.getElementById('up').style.display = 'none';
+        lm();
+        var summary = '上传完成：成功 ' + completed + ' 个，失败 ' + failed.length + ' 个';
+        if (failed.length) summary += '\n' + failed.join('\n');
+        alert(summary);
+    }
+
     function uploadOne(i) {
-        if (i >= files.length) {
-            document.getElementById('fi').value = '';
-            document.getElementById('up').style.display = 'none';
-            lm();
-            alert('上传完成 ' + total + ' 个文件');
-            return;
-        }
+        if (i >= files.length) { finish(); return; }
         var xhr = new XMLHttpRequest();
         xhr.upload.onprogress = function(e) {
             if (e.lengthComputable) {
@@ -1428,14 +1481,18 @@ function ul(files) {
             if (xhr.status >= 200 && xhr.status < 300) {
                 completed++;
                 console.log('上传成功:', files[i].name);
-                uploadOne(i + 1);
             } else {
-                alert('上传失败: ' + xhr.status);
-                document.getElementById('up').style.display = 'none';
+                var message = 'HTTP ' + xhr.status;
+                try { var body = JSON.parse(xhr.responseText); if (body && body.error) message += ' ' + body.error; } catch (e) {}
+                failed.push(files[i].name + '：' + message);
             }
+            uploadOne(i + 1);
         };
-        xhr.onerror = function() { alert('上传失败'); document.getElementById('up').style.display = 'none'; };
-        xhr.open('POST', '/api/upload?folder=' + folder);
+        xhr.onerror = function() {
+            failed.push(files[i].name + '：网络错误');
+            uploadOne(i + 1);
+        };
+        xhr.open('POST', '/api/upload?folder=' + encodeURIComponent(folder));
         var fd = new FormData();
         fd.append('file', files[i]);
         xhr.send(fd);
@@ -1526,6 +1583,10 @@ async function dm(e, id) {
             alert('删除失败: ' + err.message);
             return;
         }
+        s.ms = (s.ms || []).filter(function(x) { return x.id !== id; });
+        s.selected = s.selected.filter(function(x) { return x !== id; });
+        ub('materials');
+        rm();
         lm();
         lp();
         if (s.df) lr();
@@ -6814,6 +6875,26 @@ async function _saveWindows(snap) {
     }
 }
 
+async function _updateRoomConfig(roomId, mutate) {
+    for (var attempt = 0; attempt < 3; attempt++) {
+        var room = await apiGet('/api/rooms/' + encodeURIComponent(roomId));
+        if (!room || room.error) throw new Error((room && room.error) || '房间不存在');
+        if (!room.config_rev) throw new Error('房间配置版本缺失，请刷新后重试');
+        var cfg = _loadRoomCfg(room);
+        mutate(cfg, room);
+        try {
+            var saved = await apiCall('/api/rooms/' + encodeURIComponent(roomId), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: room.config_rev })
+            });
+            return { room: room, config: cfg, saved: saved };
+        } catch (e) {
+            if (e.status !== 409 || attempt === 2) throw e;
+        }
+    }
+}
+
 // 把预设库映射进"当前这一幕"。scope 省略 = 只映射房间视图上方选中的那个文件夹标签（s.f）；
 // scope === 'ALL' = 整个预设库（按钮组里的「整库」，把预设库当模板一次性铺满一幕时才用）。
 // 为什么默认要收窄到当前文件夹：以前这里无条件灌整库（那段代码里的 allPresets 从前叫
@@ -6847,55 +6928,31 @@ async function mapPreset(scope) {
         alert('预设库 ' + fid + ' 文件夹是空的：先在素材页选中该文件夹，再点素材上的「预设」按钮复制');
         return;
     }
-    // 基底必须现拉，不能用 s.rooms 里那份快照：那可能是几分钟前甚至上次切店前的数据，
-    // 而这里是整份 config PUT 回去 —— 期间别人/别的标签页改的窗口和另一幕会被静默回退。
-    // 本机自己压在防抖队列里的窗口编辑同理：先落库再拉，否则这次 PUT 会把它写回去的 windows 覆盖掉。
-    var r;
+    var curS = s._curScene === 'B' ? 'B' : 'A';
+    var count = 0, skipped = 0, result;
     try {
         await flushAutoSync();
-        r = await apiGet('/api/rooms/' + encodeURIComponent(s.rf));
-    }
-    catch (e) { alert('读取房间当前配置失败: ' + e.message); return; }
-    if (!r || r.error) { alert('房间不存在或已被删除: ' + (r && r.error ? r.error : s.rf)); return; }
-    // 基于 scenes[curS].folder_mappings 合并（保留已映射的素材），只写当前场景
-    var curS = s._curScene || 'A';
-    // ⚠️ 必须走 _loadRoomCfg：saveWindows 成功后会把 r.config 回写成**对象**（见本文件后面的
-    // `r.config = cfg`），这里若直接 JSON.parse 就会抛 → catch 吞掉 → cfg 变成 {} →
-    // PUT 下去的是一份空 scenes 骨架。现在只靠服务端"空 windows 不覆盖"挡着，
-    // 一旦那条例外改掉就是整房间窗口配置被清空。
-    var cfg = _loadRoomCfg(r);
-    if (curS !== 'B') curS = 'A';   // 幕只认 A/B（服务端同样会丢弃其它键）
-    var folderMs = cfg.scenes[curS].folder_mappings || {};
-    // 添加所有预设素材到对应文件夹（按ID或URL去重）
-    var count = 0, skipped = 0;
-    allPresets.forEach(function(m) {
-        var fid = m.folder_id;
-        // 文件夹名要和库里的目录名同形状（服务端 normalizeFolderMappings 会丢弃非法键）：
-        // 这里不先挡，写进去也会被服务端剪掉，而弹窗仍然报"已映射 N 个"
-        if (typeof fid !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(fid) || !m.id) { skipped++; return; }
-        if (!Array.isArray(folderMs[fid])) folderMs[fid] = [];
-        // 检查ID是否已存在，或URL对应的素材是否已在该文件夹（防止素材库文件被复制到预设后重复添加）
-        var alreadyAdded = folderMs[fid].some(function(existingId) {
-            // 已有的是预设素材
-            var existingPreset = pm.find(function(p) { return p.id === existingId; });
-            if (existingPreset && existingPreset.url === m.url) return true;
-            // 已有的是素材库原始素材
-            var existingMaterial = ms.find(function(mat) { return mat.id === existingId; });
-            if (existingMaterial && existingMaterial.url === m.url) return true;
-            // ID直接相同
-            if (existingId === m.id) return true;
-            return false;
-        });
-        if (!alreadyAdded) { folderMs[fid].push(m.id); count++; }
-    });
-    cfg.scenes[curS].folder_mappings = folderMs;
-    try {
-        await apiCall('/api/rooms/' + encodeURIComponent(s.rf), {
-            method: 'PUT',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({config: JSON.stringify(cfg)})
+        result = await _updateRoomConfig(s.rf, function (cfg) {
+            count = 0;
+            skipped = 0;
+            var folderMs = cfg.scenes[curS].folder_mappings || {};
+            allPresets.forEach(function(m) {
+                var fid = m.folder_id;
+                if (typeof fid !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(fid) || !m.id) { skipped++; return; }
+                if (!Array.isArray(folderMs[fid])) folderMs[fid] = [];
+                var alreadyAdded = folderMs[fid].some(function(existingId) {
+                    var existingPreset = pm.find(function(p) { return p.id === existingId; });
+                    if (existingPreset && existingPreset.url === m.url) return true;
+                    var existingMaterial = ms.find(function(mat) { return mat.id === existingId; });
+                    if (existingMaterial && existingMaterial.url === m.url) return true;
+                    return existingId === m.id;
+                });
+                if (!alreadyAdded) { folderMs[fid].push(m.id); count++; }
+            });
+            cfg.scenes[curS].folder_mappings = folderMs;
         });
     } catch (e) { alert('映射保存失败: ' + e.message); return; }
+    var r = result.room;
     alert((whole ? '已把预设库全部素材中的 ' : '已把预设库 ' + fid + ' 里的 ') + count + ' 条新素材映射进'
         + (curS === 'A' ? '第一幕' : '第二幕') + (whole ? '' : '的 ' + fid + ' 文件夹')
         + '（同文件夹里已有同文件的会跳过' + (skipped > 0 ? '；另有 ' + skipped + ' 条文件夹名非法，已跳过' : '') + '）');
@@ -6956,15 +7013,9 @@ async function _runFolderCopy(targets, src, fid, curS, store, cur) {
             var r = targets[i];
             if (btn) btn.textContent = '复制中 ' + (i + 1) + '/' + targets.length + '…';
             try {
-                var roomObj = await apiGet('/api/rooms/' + encodeURIComponent(r.id));
-                if (!roomObj || roomObj.error) throw new Error((roomObj && roomObj.error) || '房间不存在');
-                var cfg = _loadRoomCfg(roomObj);
-                if (src.length) cfg.scenes[curS].folder_mappings[fid] = src.slice();
-                else delete cfg.scenes[curS].folder_mappings[fid];
-                await apiCall('/api/rooms/' + encodeURIComponent(r.id), {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ config: JSON.stringify(cfg) })
+                await _updateRoomConfig(r.id, function (cfg) {
+                    if (src.length) cfg.scenes[curS].folder_mappings[fid] = src.slice();
+                    else delete cfg.scenes[curS].folder_mappings[fid];
                 });
                 ok++;
             } catch (e) { bad.push((r.name || r.id) + '：' + e.message); }
@@ -7316,6 +7367,7 @@ async function showPushDialog() {
     s.pushMs = s.ms.filter(function(x) {
         return s.selected.includes(x.id) && x.id && x.id.length > 5;
     });
+    if (!s.pushMs.length) { _pruneMaterialSelection(); alert('勾选的素材已不存在，请刷新后重新选择'); return; }
     console.log('pushMs:', s.pushMs);
     var h = '<div style="padding:24px;min-width:500px;font-size:var(--fs-title)"><h3 style="font-size:var(--fs-icon)">推送到房间</h3><p style="color:#888;margin:10px 0">已选' + s.pushMs.length + '个素材（按原文件夹归属）</p>';
     // 店铺选择
@@ -7394,44 +7446,31 @@ async function doPushToRoom() {
     for (var i = 0; i < roomIds.length; i++) {
         var roomId = roomIds[i];
         try {
-            // 获取房间当前完整配置（包含 scenes 结构）
-            var ro = await fetch('/api/rooms/' + encodeURIComponent(roomId));
-            var roomObj = await ro.json().catch(function() { return {}; });
-            if (!ro.ok || !roomObj) { failed.push(roomId + '（读取失败 HTTP ' + ro.status + '）'); continue; }
-            var config = _loadRoomCfg(roomObj);
-            if (!roomObj.config) {
-                // 老数据：config 为空才从 folders 列兜一份 A 幕映射出来
-                var legacy = {};
-                try { legacy = roomObj.folder_mappings ? (typeof roomObj.folder_mappings === 'string' ? JSON.parse(roomObj.folder_mappings) : roomObj.folder_mappings) : {}; } catch (e2) { legacy = {}; }
-                config.scenes.A.folder_mappings = (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) ? legacy : {};
-                config.scenes.A.windows = Array.isArray(config.windows) ? config.windows : [];
-                delete config.windows;
-            }
-            var folderMs = config.scenes[scene].folder_mappings;
             var added = 0;
-            // 添加素材ID到对应文件夹（按原文件夹归属，去重）
-            s.pushMs.forEach(function(mat) {
-                var folder = mat.folder || '01';
-                if (!folderMs[folder]) folderMs[folder] = [];
-                // 检查ID或URL是否已存在（同时检查素材库和预设库）
-                var exists = folderMs[folder].some(function(existingId) {
-                    var materialInMs = s.ms ? s.ms.find(function(x) { return x.id === existingId; }) : null;
-                    var materialInPm = s.pm ? s.pm.find(function(x) { return x.id === existingId; }) : null;
-                    return existingId === mat.id ||
-                           (materialInMs && materialInMs.url === mat.url) ||
-                           (materialInPm && materialInPm.url === mat.url);
+            await _updateRoomConfig(roomId, function (config, roomObj) {
+                added = 0;
+                if (!roomObj.config) {
+                    var legacy = {};
+                    try { legacy = roomObj.folder_mappings ? (typeof roomObj.folder_mappings === 'string' ? JSON.parse(roomObj.folder_mappings) : roomObj.folder_mappings) : {}; } catch (e2) { legacy = {}; }
+                    config.scenes.A.folder_mappings = (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) ? legacy : {};
+                    config.scenes.A.windows = Array.isArray(config.windows) ? config.windows : [];
+                    delete config.windows;
+                }
+                var folderMs = config.scenes[scene].folder_mappings;
+                s.pushMs.forEach(function(mat) {
+                    var folder = mat.folder || '01';
+                    if (!folderMs[folder]) folderMs[folder] = [];
+                    var exists = folderMs[folder].some(function(existingId) {
+                        var materialInMs = s.ms ? s.ms.find(function(x) { return x.id === existingId; }) : null;
+                        var materialInPm = s.pm ? s.pm.find(function(x) { return x.id === existingId; }) : null;
+                        return existingId === mat.id ||
+                               (materialInMs && materialInMs.url === mat.url) ||
+                               (materialInPm && materialInPm.url === mat.url);
+                    });
+                    if (!exists) { folderMs[folder].push(mat.id); added++; }
                 });
-                if (!exists) { folderMs[folder].push(mat.id); added++; }
+                config.scenes[scene].folder_mappings = folderMs;
             });
-            // 更新目标场景的 folder_mappings，然后保存完整 config
-            config.scenes[scene].folder_mappings = folderMs;
-            var put = await fetch('/api/rooms/' + encodeURIComponent(roomId), {
-                method: 'PUT',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({config: JSON.stringify(config)})
-            });
-            var putJson = await put.json().catch(function() { return {}; });
-            if (!put.ok || !putJson.success) { failed.push(roomId + '（保存失败：' + (putJson.error || ('HTTP ' + put.status)) + '）'); continue; }
             doneIds.push(roomId);
             totalCount += added;
             // 不用再补 POST /sync：PUT /api/rooms/:id 落库后经服务端收敛点比对配置指纹，

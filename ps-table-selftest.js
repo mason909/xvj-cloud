@@ -41,7 +41,7 @@ const apiCall = (url, opt) => putFails ? Promise.reject(new Error(putFails))
 // 学习态（候选帧 + 倒计时）归墙板表自己管，这里只证明退出时把它叫醒了
 let learns = 0;
 const box = {};
-new Function('exports', 'esc', 'escA', 's', '_loadRoomCfg', 'renderPsEditor', 'flushAutoSync', 'apiGet', 'apiCall', '_wpLearnReset',
+new Function('exports', 'esc', 'escA', 's', '_loadRoomCfg', 'renderPsEditor', 'flushAutoSync', 'apiGet', 'apiCall', '_wpLearnReset', '_exitPadMode',
   code + '\nObject.assign(exports,{' + names.join(',') + '});')(
   box, esc, escA, s,
   r => { const c = JSON.parse(r.config || '{}'); c.scenes = c.scenes || {}; ['A', 'B'].forEach(k => { c.scenes[k] = c.scenes[k] || {}; c.scenes[k].folder_mappings = c.scenes[k].folder_mappings || {}; }); return c; },
@@ -49,7 +49,8 @@ new Function('exports', 'esc', 'escA', 's', '_loadRoomCfg', 'renderPsEditor', 'f
   () => Promise.resolve(),
   apiGet,
   apiCall,
-  () => { learns++; });
+  () => { learns++; },
+  () => {});
 const T = box;
 
 let pass = 0, fail = 0;

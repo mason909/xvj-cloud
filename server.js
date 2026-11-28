@@ -330,8 +330,15 @@ function isSceneKey(k) { return k === 'A' || k === 'B'; }
  * 只有 filename（预设库没这列，查它时补 `NULL AS name`）。任何一处自己另写一条链，
  * 就会算出另一个文件名，设备端的表现为"素材明明在，却说没有"。
  */
+function presetFilename(filename, url) {
+  const ext = path.extname(String(url || '')).toLowerCase();
+  let name = clampStr(filename || String(url || '').split('/').pop() || '未知文件', 255);
+  if (/^\.[a-z0-9]{1,10}$/.test(ext)) name = name.replace(/\.[^.]*$/, '') + ext;
+  return clampStr(name, 255);
+}
+
 function manifestFilename(row) {
-  return row.filename || row.name || row.fullFilename || row.fname || row.id;
+  return presetFilename(row.filename || row.name || row.fullFilename || row.fname || row.id, row.url);
 }
 
 /**
@@ -1926,6 +1933,32 @@ const db = mysql.createPool({
   connectionLimit: 10
 });
 
+function queryConnection(conn, sql, params) {
+  return new Promise((resolve, reject) => {
+    conn.query(sql, params, (err, rows) => err ? reject(err) : resolve(rows));
+  });
+}
+
+function withTransaction(work, done) {
+  db.getConnection((err, conn) => {
+    if (err) return done(err);
+    let settled = false;
+    const finish = (e, result) => {
+      if (settled) return;
+      settled = true;
+      conn.release();
+      done(e, result);
+    };
+    conn.beginTransaction((beginErr) => {
+      if (beginErr) return finish(beginErr);
+      Promise.resolve().then(() => work(conn)).then(
+        result => conn.commit(commitErr => finish(commitErr, result)),
+        workErr => conn.rollback(() => finish(workErr))
+      );
+    });
+  });
+}
+
 // ============================================================================
 // 📡 【S-06】MQTT 配置与消息处理
 //    订阅：xvj/device/#（register|status|request|log|command 五种尾段）+ xvj/auth/response
@@ -3240,12 +3273,14 @@ app.get('/api/materials', (req, res) => {
     // 格式化返回
     const formatted = results.map(m => ({
       id: m.id,
-      filename: m.name,
+      name: m.name,
+      filename: m.filename || m.name,
       url: m.url,
       md5: m.md5 || '',
       folder: m.folder,
       thumbnail: m.thumbnail || null,
-      type: m.type || 'video'
+      type: m.type || 'video',
+      created_at: m.created_at
     }));
     
     res.json(formatted);
@@ -3283,19 +3318,15 @@ app.post('/api/config/:deviceId', (req, res) => {
  * 从所有房间的 config.scenes.A/B.folder_mappings 中移除指定素材 ID（数组或单个）
  * 有变更的房间写回 DB 并收集其 ID，全部写完后回调 done(affectedRoomIds)
  */
-function removeMaterialIdsFromAllRooms(ids, done) {
+function removeMaterialIdsFromRooms(conn, ids) {
   const killIds = Array.isArray(ids) ? ids : [ids];
-  db.query('SELECT id, config FROM rooms', [], (err, rooms) => {
+  return (async () => {
+    const rooms = await queryConnection(conn, 'SELECT id, config FROM rooms FOR UPDATE', []);
     const affected = [];
-    // done 只会有一次调用：pending 计数依赖"所有 UPDATE 回调都晚于同步的 forEach"，
-    // 这不变量将来可能被换成同步回调的实现破坏，用 finished 显式兜住。
-    let finished = false;
-    const finish = () => { if (finished) return; finished = true; done(affected); };
-    if (err || !rooms || rooms.length === 0) return finish();
-    let pending = 0;
-    rooms.forEach(room => {
-      let cfg = {};
-      try { cfg = room.config ? JSON.parse(room.config) : {}; } catch (e) { return; }
+    for (const room of rooms || []) {
+      let cfg;
+      try { cfg = room.config ? JSON.parse(room.config) : {}; }
+      catch (e) { throw new Error('房间配置解析失败: ' + room.id); }
       let changed = false;
       ['A', 'B'].forEach(sc => {
         const fm = cfg.scenes && cfg.scenes[sc] && cfg.scenes[sc].folder_mappings;
@@ -3307,20 +3338,17 @@ function removeMaterialIdsFromAllRooms(ids, done) {
           if (filtered.length !== arr.length) { fm[k] = filtered; changed = true; }
         });
       });
-      if (!changed) return;
+      if (!changed) continue;
+      await queryConnection(conn, 'UPDATE rooms SET config=? WHERE id=?', [JSON.stringify(cfg), room.id]);
       affected.push(room.id);
-      pending++;
-      db.query('UPDATE rooms SET config=? WHERE id=?', [JSON.stringify(cfg), room.id], () => {
-        pending--;
-        if (pending === 0) finish();
-      });
-    });
-    if (pending === 0) finish();
-  });
+    }
+    return affected;
+  })();
 }
 
+
 /**
- * removeMaterialIdsFromAllRooms 的只读对照版：给定一批素材 id（素材行本身 + 同 URL 的预设行），
+ * removeMaterialIdsFromRooms 的只读对照版：给定一批素材 id（素材行本身 + 同 URL 的预设行），
  * 报出哪些房间的哪些映射槽位会命中，供前端在删除前展示影响面。
  * 遍历口径与写版逐字对齐（只走 A/B 两幕、非数组槽位跳过）—— 两边算法一旦不一致，
  * "预告"就成了误导，比不预告更糟。新加一幕或改映射结构时两处一起改。
@@ -3328,25 +3356,28 @@ function removeMaterialIdsFromAllRooms(ids, done) {
 function findMaterialUsageInRooms(ids, done) {
   const killIds = Array.isArray(ids) ? ids : [ids];
   db.query('SELECT id, name, store_name, config FROM rooms', [], (err, rooms) => {
-    if (err) { console.error('📋 用量查询失败:', err.message); return done([]); }
+    if (err) { console.error('📋 用量查询失败:', err.message); return done(err); }
     const hits = [];
-    (rooms || []).forEach(room => {
-      let cfg = {};
-      try { cfg = room.config ? JSON.parse(room.config) : {}; } catch (e) { return; }
-      const slots = [];
-      ['A', 'B'].forEach(sc => {
-        const fm = cfg.scenes && cfg.scenes[sc] && cfg.scenes[sc].folder_mappings;
-        if (!fm || typeof fm !== 'object') return;
-        Object.keys(fm).forEach(k => {
-          const arr = fm[k];
-          if (!Array.isArray(arr)) return;
-          const n = arr.filter(x => killIds.includes(x)).length;
-          if (n) slots.push({ scene: sc, folder: k, count: n });
+    try {
+      (rooms || []).forEach(room => {
+        let cfg = {};
+        try { cfg = room.config ? JSON.parse(room.config) : {}; }
+        catch (e) { throw new Error('房间配置解析失败: ' + room.id); }
+        const slots = [];
+        ['A', 'B'].forEach(sc => {
+          const fm = cfg.scenes && cfg.scenes[sc] && cfg.scenes[sc].folder_mappings;
+          if (!fm || typeof fm !== 'object') return;
+          Object.keys(fm).forEach(k => {
+            const arr = fm[k];
+            if (!Array.isArray(arr)) return;
+            const n = arr.filter(x => killIds.includes(x)).length;
+            if (n) slots.push({ scene: sc, folder: k, count: n });
+          });
         });
+        if (slots.length) hits.push({ id: room.id, name: room.name, store_name: room.store_name, slots });
       });
-      if (slots.length) hits.push({ id: room.id, name: room.name, store_name: room.store_name, slots });
-    });
-    done(hits);
+    } catch (e) { return done(e); }
+    done(null, hits);
   });
 }
 
@@ -3357,7 +3388,7 @@ function findMaterialUsageInRooms(ids, done) {
 app.get('/api/preset/materials', (req, res) => {
   db.query('SELECT * FROM preset_materials ORDER BY folder_id, filename', (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
-    res.json(results || []);
+    res.json((results || []).map(p => ({ ...p, filename: manifestFilename(p) })));
   });
 });
 
@@ -3378,7 +3409,7 @@ app.post('/api/preset/materials', (req, res) => {
   // 批量"复制到预设"是前端 for...of 串行发的，纯 Date.now() 在同一毫秒里会撞 PRIMARY KEY，
   // 撞了只是"这一条没进去"，用户完全看不出来 —— 补 4 位随机后缀（历史 id 仍是 pm_ 前缀，不解析格式）
   const id = 'pm_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex');
-  const safeName = clampStr(filename || url.split('/').pop() || '未知文件', 255);
+  const safeName = presetFilename(filename, url);
   // type 只有 video/image 两种播放语义（设备端按它选解码器/ImageView）。调用方没给合法值时按扩展名判，
   // 表就是 VIDEO_EXT —— 以前这里另写了一份、只列 mp4/avi，一只 .webm 不带 type 进来就被记成 image，
   // 而房间卡片与试播闸门按另一份表判，同一条素材在三处两种身份。（原注释写的是"别的值一律按 video 收"，
@@ -3424,6 +3455,40 @@ app.post('/api/preset/materials', (req, res) => {
     });
 });
 
+function repairPresetFilenames(done) {
+  db.query('SELECT id, filename, url FROM preset_materials', (err, rows) => {
+    if (err) {
+      console.error('预设文件名修复失败:', err.message);
+      if (done) done();
+      return;
+    }
+    const list = rows || [];
+    const repaired = [];
+    let failed = 0;
+    const next = (i) => {
+      if (i >= list.length) {
+        if (repaired.length) {
+          findMaterialUsageInRooms(repaired, (usageErr, rooms) => {
+            if (!usageErr) (rooms || []).forEach(r => notifyRoomDevicesOfSync(r.id));
+            console.log('预设文件名修复:', repaired.length, '条' + (failed ? '，失败 ' + failed + '条' : ''));
+            if (done) done();
+          });
+        } else if (done) done();
+        return;
+      }
+      const row = list[i];
+      const fixed = presetFilename(row.filename, row.url);
+      if (fixed === row.filename) return next(i + 1);
+      db.query('UPDATE preset_materials SET filename=? WHERE id=?', [fixed, row.id], (updateErr) => {
+        if (updateErr) { failed++; console.error('预设文件名修复失败:', row.id, updateErr.message); }
+        else repaired.push(row.id);
+        next(i + 1);
+      });
+    };
+    next(0);
+  });
+}
+
 // 【S-03g】 预设素材的删除影响面预告（只读，与【S-02b】同族）
 // killIds 口径必须和上面的 DELETE 一致：预设只摘自己这一个 id（不牵出素材库行、不删文件）。
 // 素材库那边反过来要并上同 URL 的预设行 —— 两边不对称是有意的，别"顺手统一"。
@@ -3440,7 +3505,8 @@ app.get('/api/preset/materials/:id/usage', (req, res) => {
       db.query('SELECT id, name, filename, folder FROM materials WHERE url = ?', [preset.url],
         (err2, mats) => {
           if (err2) return res.status(500).json({ error: err2.message });
-          findMaterialUsageInRooms([mid], (rooms) => {
+          findMaterialUsageInRooms([mid], (usageErr, rooms) => {
+            if (usageErr) return res.status(500).json({ error: usageErr.message });
             res.json({
               success: true,
               preset,
@@ -3463,13 +3529,16 @@ app.delete('/api/preset/materials/:id', (req, res) => {
   db.query('SELECT * FROM preset_materials WHERE id = ?', [mid], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!rows || !rows[0]) return res.status(404).json({ error: '预设素材不存在' });
-    logAction('delete', 'preset_material', rows[0]);
-    removeMaterialIdsFromAllRooms(mid, (affected) => {
-      db.query('DELETE FROM preset_materials WHERE id = ?', [mid], (err3) => {
-        if (err3) return res.status(500).json({ error: err3.message });
-        affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-        res.json({ success: true, rooms_notified: affected.length });
-      });
+    const preset = rows[0];
+    withTransaction(async conn => {
+      const affected = await removeMaterialIdsFromRooms(conn, mid);
+      await queryConnection(conn, 'DELETE FROM preset_materials WHERE id = ?', [mid]);
+      return affected;
+    }, (deleteErr, affected) => {
+      if (deleteErr) return res.status(500).json({ error: deleteErr.message });
+      logAction('delete', 'preset_material', preset);
+      affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+      res.json({ success: true, rooms_notified: affected.length });
     });
   });
 });
@@ -3522,28 +3591,24 @@ app.delete("/api/folders/:name", (req, res) => {
     // 预设查失败同样停手，理由与上面materials 查询一致：少一份 id 就是一份悬空引用。
     const killPresets = (presetIds) => {
       const killIds = ids.concat(presetIds);
-      removeMaterialIdsFromAllRooms(killIds, (affected) => {
+      withTransaction(async conn => {
+        const affected = await removeMaterialIdsFromRooms(conn, killIds);
+        await queryConnection(conn, 'DELETE FROM materials WHERE folder=?', [name]);
+        if (urls.length) {
+          const ph = urls.map(() => '?').join(',');
+          await queryConnection(conn, `DELETE FROM preset_materials WHERE url IN (${ph})`, urls);
+        }
+        return affected;
+      }, (deleteErr, affected) => {
+        if (deleteErr) return res.status(500).json({ error: '删除文件夹失败: ' + deleteErr.message });
+        const warnings = [];
         const dir = __dirname + "/public/uploads/" + name;
-        if (require('fs').existsSync(dir)) require('fs').rmSync(dir, { recursive: true });
-        // 行删失败只记日志不中断响应：目录已经真删了，回 500 反而会让前端以为什么都没发生
-        //（materials 行留着 = 指向不存在文件的孤儿，日志里能一眼看到并手工清）
-        db.query("DELETE FROM materials WHERE folder=?", [name], (errDel) => {
-          if (errDel) console.error('❌ 删文件夹后 materials 行未清:', name, errDel.message);
-          const dropPresets = () => {
-            if (urls.length === 0) return finish();
-            const ph = urls.map(() => '?').join(',');
-            db.query(`DELETE FROM preset_materials WHERE url IN (${ph})`, urls, (errP) => {
-              if (errP) console.error('❌ 删文件夹后 preset_materials 未清:', name, errP.message);
-              finish();
-            });
-          };
-          const finish = () => {
-            affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-            logAction('delete', 'folder', { folder: name, materials: ids.length, presets: presetIds.length, rooms_notified: affected.length });
-            res.json({ success: true, removed_materials: ids.length, rooms_notified: affected.length });
-          };
-          dropPresets();
-        });
+        try {
+          if (require('fs').existsSync(dir)) require('fs').rmSync(dir, { recursive: true });
+        } catch (e) { warnings.push('物理目录清理失败: ' + name); }
+        affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+        logAction('delete', 'folder', { folder: name, materials: ids.length, presets: presetIds.length, rooms_notified: affected.length });
+        res.json({ success: true, removed_materials: ids.length, rooms_notified: affected.length, warnings });
       });
     };
     if (urls.length === 0) return killPresets([]);
@@ -3559,7 +3624,7 @@ app.delete("/api/folders/:name", (req, res) => {
 /**
  * 【S-02b】 删除影响面预告（只读）：给下面的 DELETE 用同一套 killIds 口径
  * （素材行本身 + 同 URL 的预设行），前端据此把确认框写成"会打到哪几间房"而不是"确定删除?"。
- * 没做成 DELETE 的 dry-run 参数：那要给 removeMaterialIdsFromAllRooms 塞"只算不写"分支，
+ * 没做成 DELETE 的 dry-run 参数：那要给 removeMaterialIdsFromRooms 塞"只算不写"分支，
  * 一个布尔把两条语义不同的路径揉进同一函数，比抽出这个只读版更容易出错。
  */
 app.get("/api/materials/:id/usage", (req, res) => {
@@ -3576,7 +3641,8 @@ app.get("/api/materials/:id/usage", (req, res) => {
           db.query("SELECT id, name, folder FROM materials WHERE url=? AND id<>?", [mat.url, mat.id],
             (err2, twins) => {
               if (err2) return res.status(500).json({ error: err2.message });
-              findMaterialUsageInRooms([mat.id, ...ps.map(p => p.id)], (rooms) => {
+              findMaterialUsageInRooms([mat.id, ...ps.map(p => p.id)], (usageErr, rooms) => {
+                if (usageErr) return res.status(500).json({ error: usageErr.message });
                 res.json({
                   material: mat,
                   bytes: uploadSizeBytes(mat.url) + uploadSizeBytes(mat.thumbnail),
@@ -3592,39 +3658,41 @@ app.get("/api/materials/:id/usage", (req, res) => {
 });
 
 // 【S-02c】 删除素材库条目：素材 + 同 URL 的全部预设一起删（它们共享同一物理文件）
-// 时序：查记录 → 清所有房间映射（回调里才继续，防孤儿引用）→ 删物理文件 → 删 materials/preset 行
+// 时序：查记录 → 同一事务内清所有房间映射并删 materials/preset 行 → 提交后删物理文件
 //       → 通知受影响房间设备同步 → res.json
 app.delete("/api/materials/:id", (req, res) => {
   const id = req.params.id;
   const fs = require('fs');
 
-  // 步骤1：查素材记录
   db.query("SELECT * FROM materials WHERE id=?", [id], (err, rows) => {
-    if (err || !rows || !rows[0]) {
-      return res.status(404).json({ error: '素材不存在' });
-    }
+    if (err) return res.status(500).json({ error: err.message });
+    if (!rows || !rows[0]) return res.status(404).json({ error: '素材不存在' });
     const mat = rows[0];
-    logAction('delete', 'material', mat);
 
-    // 步骤2：房间映射按「素材ID + 同URL预设ID」级联清理（映射里存的是 pm_* 预设ID）
     db.query("SELECT id FROM preset_materials WHERE url=?", [mat.url], (err1, presets) => {
+      if (err1) return res.status(500).json({ error: err1.message });
       const presetIds = (presets || []).map(p => p.id);
       const killIds = [id, ...presetIds];
-      removeMaterialIdsFromAllRooms(killIds, (affected) => {
-        // 步骤3：删物理文件（预设与素材库共享同一文件，级联后一起删）
+      const ph = killIds.map(() => '?').join(',');
+      withTransaction(async conn => {
+        const affected = await removeMaterialIdsFromRooms(conn, killIds);
+        await queryConnection(conn, `DELETE FROM materials WHERE id IN (${ph})`, killIds);
+        await queryConnection(conn, `DELETE FROM preset_materials WHERE id IN (${ph})`, killIds);
+        return affected;
+      }, (deleteErr, affected) => {
+        if (deleteErr) return res.status(500).json({ error: '删除素材失败: ' + deleteErr.message });
+        const warnings = [];
         for (const f of [mat.url, mat.thumbnail]) {
           const abs = f ? resolveUploadPath(f) : null;
-          if (!abs) continue;   // 空值或越出 uploads 根的路径一律不动磁盘
-          try { fs.unlinkSync(abs); } catch (e) { /* ignore */ }
+          if (!abs) continue;
+          try { fs.unlinkSync(abs); }
+          catch (e) {
+            if (e.code !== 'ENOENT') warnings.push('文件清理失败: ' + f);
+          }
         }
-        // 步骤4：删表记录，通知受影响房间的设备同步
-        const ph = killIds.map(() => '?').join(',');
-        db.query(`DELETE FROM materials WHERE id IN (${ph})`, killIds, (errDel) => {
-          if (errDel) return res.status(500).json({ error: '删除素材失败' });
-          db.query(`DELETE FROM preset_materials WHERE id IN (${ph})`, killIds, () => {});
-          affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-          res.json({ success: true, removed_presets: presetIds.length, rooms_notified: affected.length });
-        });
+        logAction('delete', 'material', mat);
+        affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+        res.json({ success: true, removed_presets: presetIds.length, rooms_notified: affected.length, warnings });
       });
     });
   });
@@ -4821,6 +4889,7 @@ function initDatabase() {
   `);
 
   console.log('✅ 数据库初始化完成');
+  repairPresetFilenames();
 }
 
 // ==================== 版本管理 API ====================

@@ -57,8 +57,18 @@ function mkEnv(opts) {
     throw new Error('unexpected GET ' + url);
   };
   const apiCall = async function (url, init) {
-    env.puts.push({ url: url, cfg: JSON.parse(JSON.parse(init.body).config) });
+    var body = JSON.parse(init.body);
+    env.puts.push({ url: url, cfg: JSON.parse(body.config), baseRev: body.baseRev });
     return { ok: true };
+  };
+  const updateRoomConfig = async function (id, mutate) {
+    var roomObj = await apiGet('/api/rooms/' + encodeURIComponent(id));
+    var cfg = loadRoomCfg(roomObj);
+    mutate(cfg, roomObj);
+    await apiCall('/api/rooms/' + encodeURIComponent(id), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: roomObj.config_rev })
+    });
   };
   const envApi = {
     apiGet: apiGet,
@@ -66,6 +76,7 @@ function mkEnv(opts) {
     asList: function (x) { return Array.isArray(x) ? x : []; },
     flushAutoSync: async function () {},
     _loadRoomCfg: loadRoomCfg,
+    _updateRoomConfig: updateRoomConfig,
     esc: function (x) { return String(x); },
     alert: function (m) { env.alerts.push(m); },
     // 勾选弹窗的替身：记下候选，再按 opts.pick 决定回调收到哪几间；pickCancel 模拟取消（不回调）
@@ -79,15 +90,15 @@ function mkEnv(opts) {
     lr: function () { env._lr = (env._lr || 0) + 1; },
     logAction: function (a, t, d) { env.logs.push({ action: a, data: d }); }
   };
-  const api = new Function('apiGet', 'apiCall', 'asList', 'flushAutoSync', '_loadRoomCfg', 'esc', 'alert', 'pickRoomsModal', 'document', 'lr', 'logAction', 's', block + '\nreturn {copyFolderAll: copyFolderAll};')(
+  const api = new Function('apiGet', 'apiCall', 'asList', 'flushAutoSync', '_loadRoomCfg', '_updateRoomConfig', 'esc', 'alert', 'pickRoomsModal', 'document', 'lr', 'logAction', 's', block + '\nreturn {copyFolderAll: copyFolderAll};')(
     envApi.apiGet, envApi.apiCall, envApi.asList, envApi.flushAutoSync, envApi._loadRoomCfg,
-    envApi.esc, envApi.alert, envApi.pickRoomsModal, envApi.document, envApi.lr, envApi.logAction, env.s
+    envApi._updateRoomConfig, envApi.esc, envApi.alert, envApi.pickRoomsModal, envApi.document, envApi.lr, envApi.logAction, env.s
   );
   env.copy = api.copyFolderAll;
   return env;
 }
 
-function room(o) { return { id: o.id, name: o.id, store_name: 'S', config: mkCfg({ scenes: o.scenes, wallpanel_enabled: true, output: { w: 1920, h: 1080 } }) }; }
+function room(o) { return { id: o.id, name: o.id, store_name: 'S', config_rev: 'rev-' + o.id, config: mkCfg({ scenes: o.scenes, wallpanel_enabled: true, output: { w: 1920, h: 1080 } }) }; }
 
 // 勾选弹窗的回调 copyFolderAll 不等待（真机上是点「开始复制」之后才继续）：桩里同步触发后，
 // 落库那条链还挂在微任务上，转一圈宏任务再断言，否则只会看到第一间写完。
@@ -111,6 +122,7 @@ const run = async (env) => { await env.copy(); await new Promise(r => setTimeout
   await run(env);
   eq('候选房间不含当前房间', env.picked, ['r2', 'r3']);
   eq('只 PUT 其余两间', env.puts.map(p => p.url).sort(), ['/api/rooms/r2', '/api/rooms/r3']);
+  eq('每次保存都带配置基线版本', env.puts.map(p => p.baseRev).sort(), ['rev-r2', 'rev-r3']);
   const p2 = env.puts.find(p => p.url === '/api/rooms/r2').cfg;
   eq('r2 的 03 完全替换', p2.scenes.A.folder_mappings['03'], ['m1', 'm2']);
   eq('r2 的 04 不动', p2.scenes.A.folder_mappings['04'], ['k4']);
