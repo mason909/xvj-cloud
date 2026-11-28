@@ -5554,8 +5554,7 @@ function renderWinCanvas(wins) {
             // selWin 会重绘画布，旧元素已被替换，聚焦要落到重绘后的那个框上
             var ne = document.querySelector('[data-win-id="' + w.id + '"]');
             if (ne) ne.focus();
-            _winRemember();
-            _dragging = { winId: w.id, mode: e.target.dataset.dir ? 'resize' : 'move', dir: e.target.dataset.dir || null, startX: e.clientX, startY: e.clientY, startWin: Object.assign({}, w) };
+            _dragging = { winId: w.id, mode: e.target.dataset.dir ? 'resize' : 'move', dir: e.target.dataset.dir || null, startX: e.clientX, startY: e.clientY, startWin: Object.assign({}, w), moved: false };
         };
         canvas.appendChild(el);
     });
@@ -5708,6 +5707,7 @@ function winCanvasMouseMove(e) {
         }
         newX = Math.min(Math.max(newX, boundX), Math.max(boundX, boundX + boundW - w.width));
         newY = Math.min(Math.max(newY, boundY), Math.max(boundY, boundY + boundH - w.height));
+        if (!_dragging.moved && (newX !== w.x || newY !== w.y)) { _winRemember(); _dragging.moved = true; }
         w.x = newX; w.y = newY;
     } else {
         var newW = Math.max(64, Math.round(sW.width + dx / _canvasScale));
@@ -5727,6 +5727,7 @@ function winCanvasMouseMove(e) {
             if (newH > boundY + boundH - sW.y) { newH = boundY + boundH - sW.y; newW = Math.round(newH * sW.width / sW.height); }
         }
         newW = Math.max(64, newW); newH = Math.max(64, newH);
+        if (!_dragging.moved && (newW !== w.width || newH !== w.height)) { _winRemember(); _dragging.moved = true; }
         w.width = newW; w.height = newH;
     }
     _paintSnapGuides();
@@ -5738,13 +5739,13 @@ function winCanvasMouseMove(e) {
 }
 
 function winCanvasMouseUp() {
-    if (_dragging) {
-        // 位置/尺寸在 mousemove 里已同步进 s._winCache 与 s._selWin，这里只收尾（原来那段"再抄一次 x/y"
-        // 取的是 _dragging.id，而对象里存的键叫 winId，永远查不到窗口 —— 死代码，删）
-        _dragging = null;
-        _clearSnapGuides();
-        autoSyncWinConfig();
-    }
+    if (!_dragging) return;
+    var moved = _dragging.moved;
+    // 位置/尺寸在 mousemove 里已同步进 s._winCache 与 s._selWin，这里只收尾（原来那段"再抄一次 x/y"
+    // 取的是 _dragging.id，而对象里存的键叫 winId，永远查不到窗口 —— 死代码，删）
+    _dragging = null;
+    _clearSnapGuides();
+    if (moved) autoSyncWinConfig();
 }
 
 // Arena 对标属性 → 画布占位框样式（renderWinCanvas 初建与 _renderWinRects 局部重绘共用，保证实时预览一致）
@@ -6063,7 +6064,7 @@ function _bindCropBoard() {
         if (!hd && e.target !== frame) return;   // 画板空白处不误触
         e.preventDefault();
         frame.focus();   // 点中绿框即聚焦：方向键随后微调的就是取景框
-        _cropDrag = { mode: hd ? 'resize' : 'move', dir: hd ? hd.dataset.cdir : null, startX: e.clientX, startY: e.clientY, startCrop: _cropOf(s._selWin) };
+        _cropDrag = { mode: hd ? 'resize' : 'move', dir: hd ? hd.dataset.cdir : null, startX: e.clientX, startY: e.clientY, startCrop: _cropOf(s._selWin), moved: false };
     };
     document.removeEventListener('mousemove', cropBoardMouseMove);
     document.removeEventListener('mouseup', cropBoardMouseUp);
@@ -6175,14 +6176,20 @@ function cropBoardMouseMove(e) {
     _paintCropGuides();
     var wins = s._winCache || [];
     var id = s._selWin.id;
-    _setWinCrop(wins.find(function(x) { return x.id === id; }) || s._selWin, { x: L, y: T, w: R - L, h: B - T });
+    var target = wins.find(function(x) { return x.id === id; }) || s._selWin;
+    var nextCrop = { x: L, y: T, w: R - L, h: B - T }, curCrop = _cropOf(target);
+    var changed = Math.abs(nextCrop.x - curCrop.x) > 1e-6 || Math.abs(nextCrop.y - curCrop.y) > 1e-6 ||
+                  Math.abs(nextCrop.w - curCrop.w) > 1e-6 || Math.abs(nextCrop.h - curCrop.h) > 1e-6;
+    if (!_cropDrag.moved && changed) { _winRemember(); _cropDrag.moved = true; }
+    _setWinCrop(target, nextCrop);
 }
 
 function cropBoardMouseUp() {
     if (!_cropDrag) return;
+    var moved = _cropDrag.moved;
     _cropDrag = null;
     _clearCropSnapGuides();
-    autoSyncWinConfig();
+    if (moved) autoSyncWinConfig();
 }
 
 // ============================================================================
