@@ -100,7 +100,7 @@ source_of_truth: xvj-cloud/server.js
 
 DB 里存**未加前缀**的两位编号 `"01"`；凡经 `buildPrefixedScenes` 下发给设备的
 `folder_mappings` / `play_settings` 两张表，键一律变成 `"A01"` / `"B01"`。
-**`windows` 原样透传**，`content.folderId` 仍是裸 `"01"`，由设备端按 `A01`/`01` 双键回退查表。
+**`windows` 除素材窗 `content.follow` 强制为 `true` 外原样透传**，`content.folderId` 仍是裸 `"01"`，由设备端按 `A01`/`01` 双键回退查表。
 
 | 下发键 | 设备物理目录（素材根 = `getFilesDir()`，内部存储免权限） |
 |---|---|
@@ -746,7 +746,7 @@ doRoomMaterialSync：拆成「计划 + 执行」两段
 | 房间 config 顶层 | `wallpanel_enabled` | 链路总闸（**严格 `true` 才算开**） |
 | 房间 config 顶层 | `wallpanel_serial_path` / `_baud` / `_data_bits` / `_parity` / `_stop_bits` | 串口节点 + 波特率 + 字符格式（各家面板默认值不同，白名单与 `WallPanelLink` 同一份；非法值写库前 400，不静默回落） |
 | 房间 config 顶层 | `wallpanel_bindings` | **学习绑定表**：`[{frame, folder, source}]`，`source ∈ player/panel/custom`（点歌机/墙板/自定义，缺省 `panel`）；同一格最多三码（每列一个），同一帧只能对一个格，不分幕，上限 96 条。`source` 只供界面分列，设备端忽略 |
-| 窗口 | `content.follow` | 这一窗是否跟着墙板切文件夹（只对 `SCENE_*` 有意义） |
+| 窗口 | `content.follow` | 素材窗恒为 `true`：始终跟随墙板切文件夹（只对 `SCENE_*` 有意义；云端保存与下发会纠正旧值） |
 
 - **`WallPanelParser.kt`**：纯字节状态机，无 Android 依赖（时间戳由调用方给，便于逐行移植成 JS 跑用例）。
   已知帧族查 `PROFILES` 表按定长切帧 + 校验（QB 6 字节、VOD 方向帧 5 字节…，`0x21` 家族解成 `NumberSelect`，
@@ -859,8 +859,8 @@ doRoomMaterialSync：拆成「计划 + 执行」两段
 
 > 旧文档里的 `COLOR`（大写）/ `IMAGE` / `VIDEO` 取值**都不存在**。设备端对 type 做 `uppercase()`，
 > 所以前端写小写 `color` 能命中 `COLOR` 分支。
-> `follow` 与 `folderId` 不打架：`folderId` 是"墙板没按过 / 这一帧没绑这一幕时的默认那格"。
-> **新建窗口默认 `follow=true`**（2026-11-17 用户定调）：`addWin()` 出生即带；已有窗口按库里的值不动，不要的再去属性栏取消。
+> `follow` 与 `folderId` 不打架：素材窗始终 `follow=true`，`folderId` 只是"墙板没按过 / 这一帧没绑这一幕时的默认那格"。
+> 窗口属性栏不再提供文件夹选择或跟随开关；旧配置里的 `follow:false`/缺省值会在保存与下发时自动纠正为 `true`。
 
 ### 6.4 素材三层架构
 

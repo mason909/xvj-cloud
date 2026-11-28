@@ -94,5 +94,7 @@ eq('操作面板提供无障碍名称', /class="win-actions win-actions-horizont
 eq('窗口列表保持独立可视高度', /\.win-list\{[^}]*flex:0 0 clamp\(150px,22vh,190px\)/.test(src), true);
 eq('属性面板在侧栏内独立滚动', /\.win-prop-panel\{[^}]*overflow-y:auto/.test(src), true);
 eq('几何属性使用双列紧凑布局', /\.win-geom-grid\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/.test(src), true);
+eq('窗口属性不再显示文件夹设置', /<label>文件夹<\/label>/.test(src), false);
+eq('窗口属性不再显示跟随墙板开关', /<label>跟随墙板<\/label>/.test(src), false);
 console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

@@ -5471,25 +5471,6 @@ function renderWinEditorFull() {
             // 关掉就撤、继续播原素材。存量 content.type='color' 的窗口仍按图卡渲染，但没有切回来的入口。
             h += '</div>';
         }
-        // 内容为场景（第一幕/第二幕）时：可选择具体播放文件夹；留空 = 自动播该场景首个有素材的文件夹
-        if (ctType === 'SCENE_A' || ctType === 'SCENE_B') {
-            var folderScene = ctType === 'SCENE_A' ? 'A' : 'B';
-            var _scCfg = (cfg.scenes && cfg.scenes[folderScene]) ? cfg.scenes[folderScene] : null;
-            var _scFM = (_scCfg && _scCfg.folder_mappings) ? _scCfg.folder_mappings : {};
-            var _fids = Object.keys(_scFM || {});
-            h += '<div class="win-prop-row"><label>文件夹</label><select id="wpFolder" onchange="updWinContent(\'folderId\',this.value)" style="flex:1;background:#1a1a1a;color:#eee;border:1px solid #3a3a3a;border-radius:4px;padding:4px 6px;font-size:var(--fs-meta)">';
-            h += '<option value=""' + (!ct.folderId ? ' selected' : '') + '>自动（首个有素材文件夹）</option>';
-            _fids.forEach(function(_fid) {
-                var _cnt = (_scFM[_fid] && _scFM[_fid].length) ? _scFM[_fid].length : 0;
-                h += '<option value="' + escA(_fid) + '"' + (String(ct.folderId) === _fid ? ' selected' : '') + '>文件夹 ' + esc(_fid) + (_cnt > 0 ? '（' + _cnt + '个素材）' : '（无素材）') + '</option>';
-            });
-            h += '</select></div>';
-            // 墙板跟随：本窗口播哪一格由墙板学到的码值决定（设备端查平铺的 wallpanel_bindings，不分幕）。
-            // 与上面的文件夹不打架 —— folderId 是"这台机还没人按过墙板时的默认那格"
-            var _fol = ct.follow === true;
-            h += '<div class="win-prop-row"><label>跟随墙板</label><input type="checkbox"' + (_fol ? ' checked' : '') + ' onchange="updWinContent(\'follow\',this.checked)" style="width:auto">';
-            h += '<span style="color:#888;font-size:var(--fs-micro);margin-left:6px">' + (_fol ? '按墙板学到的码切换本窗口的文件夹，上面=没按过时的默认' : '固定播上面选的文件夹，不受墙板影响') + '</span></div>';
-        }
         if (ctType === 'color') {
             h += '<div class="win-prop-row"><label>图卡</label><img src="testcard.jpg" alt="测试背景图卡" style="width:96px;height:54px;object-fit:cover;border-radius:4px;border:1px solid #3a3a3a"></div>';
             h += '<div class="win-prop-row"><span style="color:#888;font-size:var(--fs-micro)">设备端把这张测试图卡拉伸铺满窗口（随窗口形状变形，不保比例）</span></div>';
@@ -6466,9 +6447,8 @@ function _winDistribute() {
 /**
  * 添加新窗口
  * 自动生成唯一 ID，插入 windows 数组，触发 renderWinEditorFull()
- * 窗口默认：名字与类型跟随当前卡——素材窗=本幕场景窗「新窗口N」、跟随墙板；点歌窗=HDMI「点歌屏N」、
- * 不跟随墙板、模式1（点歌窗有三套配置，模式在属性栏改）。尺寸取画布 1/3 的 16:9、落在左上角、zIndex 排到最后。
- * 跟随墙板（2026-11-17 用户定调：新建窗口一律默认跟随墙板，不需要的再去属性栏取消）
+ * 窗口默认：名字与类型跟随当前卡——素材窗=本幕场景窗「新窗口N」、始终跟随墙板；点歌窗=HDMI「点歌屏N」、
+ * 模式1（点歌窗有三套配置，模式在属性栏改）。尺寸取画布 1/3 的 16:9、落在左上角、zIndex 排到最后。
  */
 async function addWin() {
     if (!s.rf) return;
@@ -6677,14 +6657,9 @@ function updSceneMasterLive(v) {
 
 function setWinContentType(type) {
     if (!s._selWin) return;
-    var prev = s._selWin.content || {}, prevType = String(prev.type || '').toUpperCase();
-    // 换类型 = content 整体重建（folderId/color/inputIndex 一并作废，这是既有口径）；
-    // 唯一保住的是 follow —— 第一幕↔第二幕之间"跟不跟墙板"是同一个意图，不该被点一下幕按钮抹掉。
-    // 切到 HDMI 时不保：它不是文件夹内容，编号没有东西可切。
+    // 换类型 = content 整体重建（folderId/color/inputIndex 一并作废）；素材窗始终跟随墙板。
     var isScene = function (t) { t = String(t || '').toUpperCase(); return t === 'SCENE_A' || t === 'SCENE_B'; };
-    s._selWin.content = (prev.follow === true && isScene(type) && isScene(prevType))
-        ? { type: type, follow: true }
-        : { type: type };
+    s._selWin.content = isScene(type) ? { type: type, follow: true } : { type: type };
     var id = s._selWin.id, wins = s._winCache || [];
     var w = wins.find(function(x) { return x.id === id; });
     if (w) w.content = Object.assign({}, s._selWin.content);
@@ -6738,6 +6713,9 @@ function saveWindows(silent, op) {
     cfg.scenes = cfg.scenes || {};
     cfg.scenes[scene] = cfg.scenes[scene] || { windows: [], master: { brightness: 1 } };
     var wins = JSON.parse(JSON.stringify((op && op.wins) || _getWinCache(cfg)));
+    wins.forEach(function(w) {
+        if (w && w.content && (w.content.type === 'SCENE_A' || w.content.type === 'SCENE_B')) w.content.follow = true;
+    });
     var payload = { windows: wins, sceneId: scene,
                     master: JSON.parse(JSON.stringify((op && op.afterMaster) || cfg.scenes[scene].master || { brightness: 1 })) };
     if (silent) payload.live = true;

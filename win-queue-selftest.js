@@ -211,6 +211,25 @@ function mkEnv() {
     eq('两类辅助配置都经过同一个写入队列', E.configPuts.map(x => x.url), ['/api/rooms/room_1', '/api/rooms/room_1']);
   }
 
+  console.log('素材窗始终跟随墙板:');
+  {
+    const E = mkEnv(), s = E.s;
+    s._winKey = 'room_1|A';
+    s._winCache = [
+      { id: 'a', name: '旧关闭', content: { type: 'SCENE_A', follow: false, folderId: '01' } },
+      { id: 'b', name: '旧缺省', content: { type: 'SCENE_B' } },
+      { id: 'h', name: '点歌', content: { type: 'HDMI', follow: false } }
+    ];
+    const p = E.saveWindows(false);
+    await tick();
+    eq('保存时纠正旧素材窗，点歌窗不添加跟随标记',
+      E.sent[0].body.windows.map(w => [w.id, w.content.follow]),
+      [['a', true], ['b', true], ['h', false]]);
+    eq('内部默认文件夹保留但不由界面编辑', E.sent[0].body.windows[0].content.folderId, '01');
+    E.sent[0].resolve(true);
+    await p;
+  }
+
   console.log('没选房间:');
   {
     const E = mkEnv();

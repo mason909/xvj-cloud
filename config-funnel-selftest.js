@@ -18,7 +18,7 @@ const names = ['prefixedFolderKey', 'panelCellKey', 'normalizeMaterialIds', 'isS
   'normalizeFolderMappings',
   'playSettingsValue', 'normalizePlaySettings', 'findPlaySettingsError',
   'mergeSceneConfig', 'prepareRoomConfig',
-  'buildPrefixedScenes', 'mergePrefixedMappings',
+  'wallpanelFollowWindows', 'buildPrefixedScenes', 'mergePrefixedMappings',
   'roomSceneDigest', 'isSafeDeviceId', 'parseRoomConfig', 'isSafeFolderName', 'isSafeSerialPath',
   'roomDebugFlag', 'roomWindowNamesFlag', 'roomWindowTestcardFlag', 'roomLogoGridFlag', 'roomWallpanelFields', 'roomWallpanelDigest', 'findWallpanelFieldError', 'resolvePreviewTarget',
   'roomDmxFields', 'roomDmxDigest', 'findDmxFieldError',
@@ -67,6 +67,18 @@ eq('返回值不再挂原型', Object.keys(polluted), ['A']);
 eq('__proto__ 脏键不污染 Object.prototype', {}.windows, undefined);
 eq('映射值是字符串时不炸成字符数组', T.buildPrefixedScenes({ A: { folder_mappings: { '01': 'ab' } } }).A.folder_mappings, { A01: ['ab'] });
 eq('windows 非数组 → []', T.buildPrefixedScenes({ A: { windows: 'x' } }).A.windows, []);
+const followWins = [
+  { id: 'off', content: { type: 'SCENE_A', folderId: '01', follow: false } },
+  { id: 'old', content: { type: 'SCENE_B' } },
+  { id: 'hdmi', content: { type: 'HDMI', follow: false } },
+  { id: 'color', content: { type: 'color' } }
+];
+eq('素材窗下发强制跟随墙板，HDMI/图卡不改',
+  T.buildPrefixedScenes({ A: { windows: followWins } }).A.windows.map(w => [w.id, w.content.follow]),
+  [['off', true], ['old', true], ['hdmi', false], ['color', undefined]]);
+eq('旧 follow:false 写库时纠正为 true',
+  T.mergeSceneConfig({ windows: [followWins[0]] }, {}, '第一幕', 'A').windows[0].content.follow, true);
+eq('归一化不修改调用方原对象', followWins[0].content.follow, false);
 eq('存量 panel_no 不跟着下发（设备端已不读）', 'panel_no' in T.buildPrefixedScenes({ A: { panel_no: { '01': 3 } } }).A, false);
 eq('play_settings 加幕前缀 + 排序，设备按物理目录 id 查', T.buildPrefixedScenes({ A: { play_settings: { '02': { order: 'shuffle' }, '03': { order: 'seq' } } } }).A.play_settings,
   { A02: { order: 'shuffle' } });
@@ -567,30 +579,31 @@ const pvCfg = function (winsA, winsB) {
   return { scenes: { A: { folder_mappings: { '01': ['a1'], '03': ['a3'] }, windows: winsA },
                     B: { folder_mappings: { '02': ['b2'] }, windows: winsB || [] } } };
 };
-const fixed = { id: 'w_fix', name: '固定03', enabled: true, zIndex: 2, content: { type: 'SCENE_A', folderId: '03' } };
+const fixed = { id: 'w_fix', name: '素材窗03', enabled: true, zIndex: 2, content: { type: 'SCENE_A', folderId: '03' } };
 const fol = { id: 'w_fol', name: '跟随主屏', enabled: true, zIndex: 9, content: { type: 'SCENE_A', folderId: '01', follow: true } };
-eq('固定窗按 folderId 命中', T.resolvePreviewTarget(pvCfg([fixed]), 'A', '03').winId, 'w_fix');
+eq('未带 follow 的旧素材窗也按跟随窗命中', T.resolvePreviewTarget(pvCfg([fixed]), 'A', '03').winId, 'w_fix');
 eq('跟随窗对任何本格素材都算候选（云端看不到设备当前编号）',
   T.resolvePreviewTarget(pvCfg([fol]), 'A', '07').winId, 'w_fol');
 // 整组而非单扇：只接管一扇 = 当场分裂屏幕，播完那一扇还回到自己被冻住的位置（用户定调 2026-11-11）
-eq('跟随窗与固定窗同时命中 → 两扇都要进名单，zIndex 降序、首扇留作兜底',
+eq('所有素材窗同时命中 → 两扇都要进名单，zIndex 降序、首扇留作兜底',
   [T.resolvePreviewTarget(pvCfg([fixed, fol]), 'A', '03').winIds,
    T.resolvePreviewTarget(pvCfg([fixed, fol]), 'A', '03').winId,
    T.resolvePreviewTarget(pvCfg([fixed, fol]), 'A', '03').winName],
   [['w_fol', 'w_fix'], 'w_fol', '跟随主屏 等 2 扇窗']);
-const fixed2 = { id: 'w_fix2', name: '也绑03', enabled: true, zIndex: 5, content: { type: 'SCENE_A', folderId: '03' } };
-eq('同格多扇固定窗全部命中（生产 201/301 就是这个形状）',
+const fixed2 = { id: 'w_fix2', name: '素材窗03b', enabled: true, zIndex: 5, content: { type: 'SCENE_A', folderId: '03' } };
+eq('同幕多扇素材窗全部命中（不再按 folderId 分组）',
   T.resolvePreviewTarget(pvCfg([fixed, fixed2, fol]), 'A', '03').winIds, ['w_fol', 'w_fix2', 'w_fix']);
 eq('enabled:false 的跟随窗不当候选', T.resolvePreviewTarget(pvCfg([{ id: 'x', name: 'x', enabled: false, zIndex: 9, content: { type: 'SCENE_A', follow: true } }]), 'A', '03'), null);
 const hdmi = { id: 'h', name: 'h', enabled: true, zIndex: 9, content: { type: 'HDMI', follow: true } };
 eq('HDMI 窗挂着 follow 也不进命中组（非本幕 SCENE 直接排除）',
   T.resolvePreviewTarget(pvCfg([fixed, hdmi]), 'A', '03').winIds, ['w_fix']);
-const dirty = { id: 's', name: 's', enabled: true, zIndex: 9, content: { type: 'SCENE_A', folderId: '03', follow: 'yes' } };
-const fixed7 = { id: 'w_fix7', name: '固定07', enabled: true, zIndex: 1, content: { type: 'SCENE_A', folderId: '07' } };
-eq('follow 脏值（字符串 "yes"）不算跟随', T.resolvePreviewTarget(pvCfg([fixed7, dirty]), 'A', '07').winIds, ['w_fix7']);
+const dirty = { id: 's', name: '旧脏跟随值', enabled: true, zIndex: 9, content: { type: 'SCENE_A', folderId: '03', follow: 'yes' } };
+const fixed7 = { id: 'w_fix7', name: '素材窗07', enabled: true, zIndex: 1, content: { type: 'SCENE_A', folderId: '07' } };
+eq('follow 脏值也统一纠正为跟随，两扇都命中',
+  T.resolvePreviewTarget(pvCfg([fixed7, dirty]), 'A', '07').winIds, ['s', 'w_fix7']);
 // 兜底：这一格没窗口绑/在播时，试播按最高权限接管**本幕**全部启用窗（#161 定调 + #176 收口），
 // 设备端只落真在屏上的那几扇（previewTargets 的 named 兜底）
-eq('空格兜底 = 接管本幕全部启用窗',
+eq('试播接管本幕全部启用素材窗',
   T.resolvePreviewTarget(pvCfg([fixed, hdmi]), 'A', '07').winIds, ['w_fix']);
 // #176 之后兜底名单也按 content.type 认幕：HDMI/测试色窗跟这一幕的这格没关系，
 // 一间房只挂着 HDMI 窗时试播无窗可接管 = 如实报"没有可接管的窗口"，不拿别的幕的窗顶数

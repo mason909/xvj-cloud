@@ -81,7 +81,8 @@
  *   }
  *   ⚠️ 出口一致性：DB 里存未加前缀的 "01"，凡经 buildPrefixedScenes 下发给设备的
  *   folder_mappings / play_settings 键一律变成 "A01"/"B01"（避免 A/B 共用物理目录名）。
- *   但 windows 是原样透传的（content.folderId 仍是 "01"），由 APK 端按 A01/01 双键回退查表。
+ *   但 windows 的文件夹号仍是裸 "01"（content.folderId 由 APK 按 A01/01 双键回退查表）；
+ *   素材窗的 content.follow 会在保存/下发时强制为 true。
  *
  * 墙板（485 串口）房间级字段（与 debug 同级的 config 顶层键）：
  *   wallpanel_enabled: Boolean     // 串口监听总闸，严格 true 才算开
@@ -504,6 +505,16 @@ function findPlaySettingsError(cfg) {
   return null;
 }
 
+function wallpanelFollowWindows(windows) {
+  if (!Array.isArray(windows)) return [];
+  return windows.map(function(w) {
+    if (!isPlainObject(w) || !isPlainObject(w.content)) return w;
+    var type = String(w.content.type || '').toUpperCase();
+    if (type !== 'SCENE_A' && type !== 'SCENE_B') return w;
+    return Object.assign({}, w, { content: Object.assign({}, w.content, { follow: true }) });
+  });
+}
+
 /**
  * 单幕合并：incoming（PUT 整份 config 时带的那一幕）× existing（DB 里的那一幕）→ 落库形状。
  * 四个字段的"没传"口径，各自都不能猜：
@@ -536,7 +547,7 @@ function mergeSceneConfig(incoming, existing, defaultName, sceneKey) {
     name: src.name || ex.name || defaultName,
     folder_mappings: mappings,
     play_settings: playSettings,
-    windows: (Array.isArray(src.windows) && src.windows.length > 0) ? src.windows : (ex.windows || []),
+    windows: wallpanelFollowWindows((Array.isArray(src.windows) && src.windows.length > 0) ? src.windows : (ex.windows || [])),
     master: master
   };
 }
@@ -628,7 +639,7 @@ function prepareRoomConfig(raw, existingCfg) {
 
 /**
  * DB 形状的 scenes → 下发形状：幕内两张表（folder_mappings / play_settings）的文件夹键
- * 一律加幕前缀（"01" → "A01" / "B01"）；windows 原样透传，content.folderId 仍是裸 "01"。
+ * 一律加幕前缀（"01" → "A01" / "B01"）；素材窗 content.follow 强制为 true，content.folderId 仍是裸 "01"。
  * @param {object} scenes - { A: { folder_mappings: { "01": [...] }, play_settings: { "01": {...} }, windows: [...] }, B: {...} }
  * @returns {object} - { A: { folder_mappings: { "A01": [...] }, play_settings: { "A01": {...} }, windows: [...] }, B: {...} }
  * 用途：MQTT 发送时统一格式，避免 A/B 两幕共用 "01" 导致物理文件夹冲突（设备按前缀落 scenea/sceneb 目录）。
@@ -652,7 +663,7 @@ function buildPrefixedScenes(scenes) {
     result[key] = {
       name: sceneData.name,
       folder_mappings: prefixedMappings,
-      windows: Array.isArray(sceneData.windows) ? sceneData.windows : []
+      windows: wallpanelFollowWindows(Array.isArray(sceneData.windows) ? sceneData.windows : [])
     };
     if (sceneData.master) result[key].master = sceneData.master;
     // 播放设置加幕前缀 + 排序 + 空表不落键（默认值不该让全库 rev 漂移一次）。
@@ -2774,8 +2785,7 @@ const PREVIEW_VIDEO_RE = new RegExp('\\.(' + VIDEO_EXT.join('|') + ')$', 'i');
 /**
  * 房间 config → "这一格的素材该落在哪些窗"（与 APK applySceneConfigs 的选窗规则同口径）：
  *   候选 = 这一幕里 enabled 不为 false、content.type 是 SCENE_<本幕>、且"能播这一格"：
- *          固定窗口看 content.folderId（为空时按 APK 的"自动取本幕第一个有素材的文件夹"回退）；
- *          content.follow=true 的窗口播哪一格由墙板决定，云端看不到设备此刻切到了哪，
+ *          素材窗始终跟随墙板，云端看不到设备此刻切到了哪，
  *          按"它随时可能播这一格"算命中 —— 现场主屏往往就是那扇跟随窗，
  *          排除它会让试播报"没有窗口绑这一格"，而屏上明明播得动。
  *   命中是**全部**：所有窗口的画面严格同步是用户定调的硬约束（2026-11-11），试播只落一扇
@@ -2796,7 +2806,6 @@ function resolvePreviewTarget(cfg, scene, folder) {
   const scenes = buildPrefixedScenes((cfg && cfg.scenes) || {});
   const sceneData = scenes[scene];
   if (!sceneData) return null;
-  const mappings = sceneData.folder_mappings;
   const wanted = prefixedFolderKey(scene, folder);
   // APK 的选窗是把两幕数组合成一份再按 content.type 定性（mergeSceneWindows + resolveWindowFolder），
   // 云端必须跟着合，否则像 201 那样"SCENE_B 的窗存在 scenes.A.windows"的房间，第二幕算不出任何窗。
@@ -2809,15 +2818,10 @@ function resolvePreviewTarget(cfg, scene, folder) {
     if (scene !== 'A') return null;
     return { winIds: ['win_1'], winId: 'win_1', winName: '窗口1（默认）', physicalFolder: wanted };
   }
-  // 未指定文件夹的窗口播哪一个：APK 取映射里第一个非空文件夹，排序在 buildPrefixedScenes 里已做完
-  const autoFolder = Object.keys(mappings).find(k => (mappings[k] || []).length > 0);
   const matched = allWindows.filter(w => {
     if (!isPlainObject(w) || w.enabled === false) return false;
     const c = isPlainObject(w.content) ? w.content : {};
-    if (String(c.type || '').toUpperCase() !== 'SCENE_' + scene) return false;
-    if (c.follow === true) return true;
-    const req = String(c.folderId || '').trim();
-    return req ? prefixedFolderKey(scene, req) === wanted : autoFolder === wanted;
+    return String(c.type || '').toUpperCase() === 'SCENE_' + scene;
   });
   // 手动试播 = 最高权限（2026-11-11 用户定调）：点任意一格的素材都要立即接管播一遍，播完各自回到原位。
   // 这一格有窗口在播/绑定 → 接管那组（严格同步）；没有 → 退回接管**本幕**全部启用窗口，
@@ -4389,6 +4393,7 @@ app.put('/api/rooms/:id/windows', (req, res) => {
       return res.status(400).json({ error: '窗口坐标必须是 0~7680 的整数，宽高必须是 64~7680 的整数' });
     }
   }
+  const savedWindows = wallpanelFollowWindows(windows);
   db.query('SELECT config FROM rooms WHERE id = ?', [id], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!rows || rows.length === 0) return res.status(404).json({ error: '房间不存在' });
@@ -4414,7 +4419,7 @@ app.put('/api/rooms/:id/windows', (req, res) => {
       // 该幕还没建过（旧数据只存了单幕）：按标准形状补上，与上面 scenes 缺失时的初始化同构
       existingConfig.scenes[targetScene] = mergeSceneConfig(null, null, targetScene === 'A' ? '第一幕' : '第二幕', targetScene);
     }
-    existingConfig.scenes[targetScene].windows = windows;
+    existingConfig.scenes[targetScene].windows = savedWindows;
     // 场景总亮度（Arena 屏级总控对标）：传入则 clamp 到 [0,1] 后保存
     if (master && master.brightness != null) {
       const mb = parseFloat(master.brightness);
@@ -4427,7 +4432,7 @@ app.put('/api/rooms/:id/windows', (req, res) => {
         return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重新编辑', config_rev: roomConfigRev(rows[0]) });
       }
       // live 轻推不记操作日志（拖动期间每350ms一次，避免刷屏）
-      if (!live) logAction('update_windows', 'room', { id, scene: targetScene, windows });
+      if (!live) logAction('update_windows', 'room', { id, scene: targetScene, windows: savedWindows });
 
       // 下发。两条路都只发 authorized=1 的设备（【修复 20260911】房间会残留历次卸载重装的
       // authorized=0 历史记录，此前无过滤且只取第一行，update_windows 全发给了幽灵设备，真机收不到）
@@ -4445,7 +4450,7 @@ app.put('/api/rooms/:id/windows', (req, res) => {
         notifyRoomConfigChanged(id, rows[0].config, existingConfig, 'PUT /windows');
       }
 
-      res.json({ success: true, scene: targetScene, windows, config_rev: roomConfigRev({ config: newConfigStr }) });
+      res.json({ success: true, scene: targetScene, windows: savedWindows, config_rev: roomConfigRev({ config: newConfigStr }) });
     });
   });
 });
