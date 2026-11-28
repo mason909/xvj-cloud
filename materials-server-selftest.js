@@ -43,13 +43,16 @@ function response() {
   console.log('素材列表与预设写入');
   const listRoute = slice("app.get('/api/materials'", '// 【S-13d】');
   let listHandler;
-  let listDb = { query(sql, args, cb) { cb(null, [{ id: 'm1', name: 'clip', filename: 'clip.mp4', folder: '01', type: 'video' }]); } };
+  let listDb = { query(sql, args, cb) { cb(null, [{ id: 'm1', name: 'clip', filename: 'clip.mp4', folder: '01', type: 'video', resolution: '1920,1080' }]); } };
   new Function('app', 'db', listRoute)({ get(p, fn) { listHandler = fn; } }, listDb);
   const listRes = await response();
   listHandler({ query: {} }, listRes);
   const listBody = (await listRes.promise).body;
   eq('素材列表 filename 返回真实设备文件名', listBody[0].filename, 'clip.mp4');
   eq('素材列表保留显示名', listBody[0].name, 'clip');
+  eq('素材列表返回分辨率', listBody[0].resolution, '1920,1080');
+  eq('预设列表关联素材分辨率', /SELECT m\.resolution FROM materials m WHERE m\.url = p\.url/.test(src), true);
+  eq('图片上传同样探测分辨率', /type === "video"[\s\S]*else \{[\s\S]*ffprobe[\s\S]*resolution = probe\.trim\(\)/.test(src), true);
 
   const presetRoute = slice("app.post('/api/preset/materials'", 'function repairPresetFilenames');
   let presetHandler;

@@ -76,7 +76,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   const state = {
     f: '01', selected: [], _materialQuery: '', _materialSort: 'newest', _materialFilter: 'all',
     ms: [
-      { id: 'a', folder: '01', filename: 'alpha.mp4', url: '/a.mp4', type: 'video', created_at: '2026-01-01' },
+      { id: 'a', folder: '01', filename: 'alpha.mp4', url: '/a.mp4', type: 'video', resolution: '1920,1080', created_at: '2026-01-01' },
       { id: 'b', folder: '01', filename: 'beta.webm', url: '/b.webm', type: 'video', created_at: '2026-03-01' },
       { id: 'c', folder: '01', filename: 'gamma.mp4', url: '/c.mp4', type: 'video', created_at: '2026-02-01' },
       { id: 'd', folder: '02', filename: 'alpha-other.mp4', url: '/d.mp4', type: 'video', created_at: '2026-04-01' }
@@ -88,6 +88,8 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   );
   renderApi.rm();
   eq('默认最新上传排序', grid.innerHTML.indexOf('beta.webm') < grid.innerHTML.indexOf('gamma.mp4'), true);
+  eq('分辨率角标格式化为宽×高', grid.innerHTML.includes('<span class="card-res">1920×1080</span>'), true);
+  eq('分辨率角标定位在缩略图左下角', /\.card-res\{[^}]*left:6px;[^}]*bottom:6px;/.test(src), true);
   eq('结果计数只统计当前文件夹', count.textContent, '显示 3 / 3 个');
   renderApi.setMaterialQuery('ALPHA');
   eq('搜索忽略大小写', [grid.innerHTML.includes('alpha.mp4'), grid.innerHTML.includes('beta.webm'), count.textContent], [true, false, '显示 1 / 3 个']);

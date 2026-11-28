@@ -3279,6 +3279,7 @@ app.get('/api/materials', (req, res) => {
       md5: m.md5 || '',
       folder: m.folder,
       thumbnail: m.thumbnail || null,
+      resolution: m.resolution || null,
       type: m.type || 'video',
       created_at: m.created_at
     }));
@@ -3386,7 +3387,9 @@ function findMaterialUsageInRooms(ids, done) {
 
 // 【S-03】 获取预设素材列表
 app.get('/api/preset/materials', (req, res) => {
-  db.query('SELECT * FROM preset_materials ORDER BY folder_id, filename', (err, results) => {
+  db.query(`SELECT p.*, (
+    SELECT m.resolution FROM materials m WHERE m.url = p.url ORDER BY m.created_at DESC LIMIT 1
+  ) AS resolution FROM preset_materials p ORDER BY p.folder_id, p.filename`, (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json((results || []).map(p => ({ ...p, filename: manifestFilename(p) })));
   });
@@ -3946,13 +3949,20 @@ app.post("/api/upload", (req, res) => {
         md5FileStream(req.file.path).then(finish).catch(() => finish(null));
       })();
     } else {
-      // 图片以前直接 finish(null) —— 等于每只图片素材永远没有内容指纹。
-      // 设备端 syncFolderWithIds 的判定顺序是「md5 一致 → 跳过」，md5 为空就只能退到
-      // ETag/Last-Modified 复核；而装 APK 与 OTA 都会清掉 prefs（168 实测），那时连 ETag 缓存都没有，
-      // 清单里的 md5 又是空串 → 只能无条件 GET 把整只文件重下一遍。
-      // 摘要算的是落盘后的字节，与 room-materials-v2 下发的 md5、设备下载到的文件同源。
-      // 失败仍按"无指纹"放行：不能因为一次哈希出错就把用户的上传报成失败。
-      md5FileStream(req.file.path).then(finish).catch(() => finish(null));
+      (async () => {
+        try {
+          const probe = await execFileAsync('ffprobe',
+            ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
+          resolution = probe.trim();
+        } catch (e) { /* 分辨率探测失败不阻断上传 */ }
+        // 图片以前直接 finish(null) —— 等于每只图片素材永远没有内容指纹。
+        // 设备端 syncFolderWithIds 的判定顺序是「md5 一致 → 跳过」，md5 为空就只能退到
+        // ETag/Last-Modified 复核；而装 APK 与 OTA 都会清掉 prefs（168 实测），那时连 ETag 缓存都没有，
+        // 清单里的 md5 又是空串 → 只能无条件 GET 把整只文件重下一遍。
+        // 摘要算的是落盘后的字节，与 room-materials-v2 下发的 md5、设备下载到的文件同源。
+        // 失败仍按"无指纹"放行：不能因为一次哈希出错就把用户的上传报成失败。
+        md5FileStream(req.file.path).then(finish).catch(() => finish(null));
+      })();
     }
   });
 });

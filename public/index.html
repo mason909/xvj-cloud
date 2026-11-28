@@ -101,7 +101,7 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .card:hover{transform:translateY(-4px);box-shadow:0 8px 20px rgba(233,69,96,0.15)}
 .card img{width:100%;aspect-ratio:1;object-fit:cover}
 .card-thumb{width:100%;aspect-ratio:1;background:#2a2a2a;display:flex;align-items:center;justify-content:center;font-size:var(--fs-icon)}
-.card-res{font-size:var(--fs-micro);color:#888;text-align:center;padding:2px;background:#222}
+.card-res{position:absolute;left:6px;bottom:6px;z-index:2;max-width:calc(100% - 12px);padding:2px 5px;border-radius:4px;background:rgba(0,0,0,.72);color:#fff;font-size:var(--fs-micro);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
 .card-name{padding:12px;font-size:var(--fs-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-check{position:absolute;top:8px;left:8px;z-index:5;width:24px;height:24px;cursor:pointer;accent-color:#e94560}
 .card-del{position:absolute;top:8px;right:8px;width:24px;height:24px;background:#dc3545;border:none;border-radius:4px;color:#fff;cursor:pointer;display:none;align-items:center;justify-content:center;font-size:var(--fs-meta)}
@@ -115,7 +115,7 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .modal-content{position:relative;max-width:95%;max-height:95%;overflow:auto;background:#1a1a1a;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.5)}
 .modal img,.modal video{width:100%;height:auto;max-height:90vh;display:block}
 .modal-close{position:absolute;top:10px;right:10px;background:rgba(0,0,0,0.5);color:#fff;border:none;width:36px;height:36px;border-radius:50%;cursor:pointer;font-size:var(--fs-title);z-index:10}
-.card-pv{cursor:pointer}
+.card-pv{cursor:pointer;position:relative}
 .pv-err{padding:30px;text-align:center;color:#f44336;font-size:var(--fs-ui);min-width:300px}
 .pv-err-url{margin-top:8px;color:#666;font-size:var(--fs-micro);word-break:break-all}
 .modal-close:hover{background:#e94560}
@@ -1386,6 +1386,8 @@ function rm() {
         } else {
             thumb = x.url ? '<img src="' + escA(x.url) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">?</div>';
         }
+        var resMatch = String(x.resolution || '').match(/(\d+)\s*[,x×]\s*(\d+)/i);
+        if (resMatch) thumb += '<span class="card-res">' + escA(resMatch[1] + '×' + resMatch[2]) + '</span>';
         h += '<div class="card ' + (sel ? 'selected' : '') + (isPreset ? ' card-presetted' : '') + '">';
         h += '<input type="checkbox" class="card-check" ' + (sel ? 'checked' : '') + ' onclick="event.stopPropagation();tc(\'' + escJsA(x.id) + '\')">';
         h += '<button class="card-del" title="删除素材（会先列出有多少预设和房间在用它）" onclick="dm(event,\'' + escJsA(x.id) + '\')">×</button>';
@@ -1709,6 +1711,8 @@ function prm() {
         var t = kind === 'video' ? (thumbUrl ? '<img src="' + escA(thumbUrl) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">▶</div>')
             : kind === 'audio' ? '<div class="card-thumb">♪</div>'
             : (url ? '<img src="' + escA(url) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">?</div>');
+        var resMatch = String(x.resolution || '').match(/(\d+)\s*[,x×]\s*(\d+)/i);
+        if (resMatch) t += '<span class="card-res">' + escA(resMatch[1] + '×' + resMatch[2]) + '</span>';
         h += '<div class="card"><button class="card-del" title="删除预设（会先列出有多少房间在用它）" onclick="dpm(event,\'' + escJsA(x.id) + '\')">×</button>';
         h += '<div class="card-pv" title="单击预览（Esc 关闭）" data-pv-url="' + escA(url) + '" data-pv-type="' + escA(kind) + '" data-pv-thumb="' + escA(thumbUrl) + '">' + t + '</div>';
         h += '<div class="card-name" title="' + escA(x.filename || '') + '">' + esc(x.filename) + '</div></div>';
