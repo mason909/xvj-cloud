@@ -91,5 +91,8 @@ eq('操作工具栏位于画布主列内', /class="win-editor-main"/.test(src) &
 eq('操作按钮统一禁用态', /\.win-action-btn:disabled\{opacity:\.46;cursor:not-allowed\}/.test(src), true);
 eq('保存状态使用语义化状态属性', /id="winSaveState" class="win-save-state" aria-live="polite" data-state="/.test(src), true);
 eq('操作面板提供无障碍名称', /class="win-actions win-actions-horizontal" aria-label="窗口编辑操作"/.test(src), true);
+eq('窗口列表保持独立可视高度', /\.win-list\{[^}]*flex:0 0 clamp\(150px,22vh,190px\)/.test(src), true);
+eq('属性面板在侧栏内独立滚动', /\.win-prop-panel\{[^}]*overflow-y:auto/.test(src), true);
+eq('几何属性使用双列紧凑布局', /\.win-geom-grid\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/.test(src), true);
 console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

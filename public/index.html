@@ -196,8 +196,8 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .win-crop-title{font-size:var(--fs-micro);color:#2ecc71;margin:2px 0 6px;font-weight:bold;letter-spacing:0.03em}
 .win-crop-btn{background:#2a2a2a;border:1px solid #3a3a3a;color:#888;border-radius:4px;padding:4px 8px;font-size:var(--fs-micro);cursor:pointer;width:100%}
 .win-crop-btn:hover{background:rgba(46,204,113,0.15);border-color:#2ecc71;color:#2ecc71}
-.win-sidebar{width:clamp(176px,17vw,220px);flex-shrink:0;display:flex;flex-direction:column;gap:8px}
-.win-list{background:#242424;border-radius:8px;overflow:hidden;flex:1;min-height:0;display:flex;flex-direction:column}
+.win-sidebar{width:clamp(240px,19vw,284px);flex-shrink:0;min-height:0;display:flex;flex-direction:column;gap:8px;overflow:hidden}
+.win-list{flex:0 0 clamp(150px,22vh,190px);min-height:0;background:#242424;border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
 .win-list-header{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:#252525;border-bottom:1px solid #333}
 .win-list-header span{font-size:var(--fs-meta);font-weight:bold;color:#ccc}
 .win-list-body{flex:1;overflow-y:auto;padding:6px}
@@ -213,7 +213,13 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .win-tab{background:#1f1f1f;border:1px solid #3a3a3a;color:#888;padding:3px 10px;border-radius:5px;font-size:var(--fs-meta);cursor:pointer;line-height:1.5}
 .win-tab:hover{color:#ccc;border-color:#555}
 .win-tab.active{background:rgba(233,69,96,0.16);border-color:#e94560;color:#e94560;font-weight:600}
-.win-prop-panel{background:#242424;border-radius:8px;padding:12px}
+.win-prop-panel{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;background:#242424;border-radius:8px;padding:10px 12px;scrollbar-width:thin;scrollbar-color:#444 #242424}
+.win-prop-panel::-webkit-scrollbar,.win-list-body::-webkit-scrollbar{width:6px}
+.win-prop-panel::-webkit-scrollbar-thumb,.win-list-body::-webkit-scrollbar-thumb{background:#444;border-radius:3px}
+.win-prop-panel::-webkit-scrollbar-track,.win-list-body::-webkit-scrollbar-track{background:transparent}
+.win-geom-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:7px}
+.win-geom-grid .win-prop-row{margin-bottom:0;min-width:0}
+.win-geom-grid .win-prop-row label{min-width:0;width:34px}
 .win-prop-title{font-size:var(--fs-micro);color:#888;margin-bottom:10px;font-weight:bold;text-transform:uppercase;letter-spacing:0.05em}
 .win-prop-row{display:flex;align-items:center;margin-bottom:8px;font-size:var(--fs-meta);gap:6px}
 .win-prop-row label{color:#888;min-width:52px;flex-shrink:0}
@@ -422,7 +428,9 @@ body.nav-off .brand-name{display:inline}
 .win-canvas-area{width:100%;height:44vh;min-height:240px;flex:none}
 .crop-stage{width:100%;height:58vh;min-height:300px;flex:none}
 .win-sidebar,.crop-side{width:auto;flex:none;max-height:none}
-.win-list{min-height:110px}
+.win-sidebar{overflow:visible}
+.win-list{flex:0 0 140px;min-height:110px}
+.win-prop-panel{flex:none;overflow:visible}
 .crop-slice-list{max-height:110px}
 }
 /* 工具栏控件与操作记录行：原先每个下拉都抄一遍内联样式，收成一个类 */
@@ -5321,11 +5329,13 @@ function _winGeomRowsHtml(w, asCrop) {
     var unit = asCrop ? ' min="0" step="1" title="单位 px（输入画面 ' + _IN_W + '×' + _IN_H + '）"'
                       : ' step="1" title="单位 px（输出基准 ' + _designW + '×' + _designH + '，改基准在画布右下角）"';
     var locked = !!(asCrop ? (s._cropRatioLock && s._cropRatioLock[w.id]) : (s._winRatioLock && s._winRatioLock[w.id]));
-    var h = '';
+    var h = asCrop ? '' : '<div class="win-geom-grid">';
+    var compactLabel = { wpX: 'X', wpY: 'Y', wpW: '宽度', wpH: '高度' };
     [['wpX', '位置 X', 'x', 0], ['wpY', '位置 Y', 'y', 0], ['wpW', '宽度', 'width', 64], ['wpH', '高度', 'height', 64]].forEach(function(r) {
         var call = asCrop ? "updWinCropField('" + r[2] + "',this.value)" : "updWinField('" + r[2] + "',parseInt(this.value)||" + r[3] + ")";
-        h += '<div class="win-prop-row"><label>' + r[1] + '</label><input type="number" id="' + r[0] + '" value="' + escA(val(r[2])) + '"' + unit + ' oninput="' + call + '"' + (asCrop ? ' onblur="' + call + '"' : '') + '></div>';
+        h += '<div class="win-prop-row"><label>' + (asCrop ? r[1] : compactLabel[r[0]]) + '</label><input type="number" id="' + r[0] + '" value="' + escA(val(r[2])) + '"' + unit + ' oninput="' + call + '"' + (asCrop ? ' onblur="' + call + '"' : '') + '></div>';
     });
+    if (!asCrop) h += '</div>';
     h += '<div class="win-prop-row"><label>比例</label><button class="lock-btn' + (locked?' active':'') + '" id="wpRatioLock" onclick="' + (asCrop ? 'toggleCropRatio' : 'toggleWinRatio') + '(\'' + escJsA(w.id) + '\')">' + (locked?'🔒':'🔓') + ' 锁定</button></div>';
     h += '<div class="win-ratio-presets">';
     ratioPresets.forEach(function(p) { h += '<button class="win-ratio-btn" onclick="' + (asCrop ? 'setCropRatio' : 'setWinRatio') + '(\'' + p.w + ',' + p.h + '\')">' + p.label + '</button>'; });
