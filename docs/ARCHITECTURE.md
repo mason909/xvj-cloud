@@ -1,3 +1,9 @@
+---
+status: active
+last_verified: 2026-11-28
+source_of_truth: xvj-cloud/server.js
+---
+
 # XVJ 系统架构文档
 
 > 状态：活跃。
