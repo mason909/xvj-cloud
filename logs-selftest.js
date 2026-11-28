@@ -76,7 +76,10 @@ function frontendEnv() {
     api.logAction('x'.repeat(80), 'y'.repeat(80), { text: 'z'.repeat(70000) }, err => { callbackErr = err; });
     eq('日志写入回调收到结果', callbackErr, null);
     eq('action/target 按列宽截断', calls[0].args.slice(0, 2).map(x => x.length), [50, 50]);
-    eq('超长 details 截断', calls[0].args[2].length <= 60010 && calls[0].args[2].endsWith('(截断)'), true);
+    eq('超长 details 按字节截断', Buffer.byteLength(calls[0].args[2], 'utf8') <= 65535 && calls[0].args[2].endsWith('(截断)'), true);
+    calls.length = 0;
+    api.logAction('a', 'b', '中'.repeat(70000), () => {});
+    eq('中文 details 不超过 TEXT 字节上限', Buffer.byteLength(calls[0].args[2], 'utf8') <= 65535 && !calls[0].args[2].includes('\ufffd'), true);
     env.db.query = (sql, args, cb) => cb(new Error('db down'));
     let failed = null;
     api.logAction('a', 'b', null, err => { failed = err.message; });
@@ -128,10 +131,33 @@ function frontendEnv() {
     eq('设备日志非法时间返回 400', bad.statusCode, 400);
   }
   {
+    const block = between(server, 'function ensureDbIndex(', '// operation_logs 保留策略');
+    const calls = [];
+    const db = { query(sql, args, cb) {
+      if (typeof args === 'function') { cb = args; args = []; }
+      calls.push({ sql, args });
+      if (sql.includes('information_schema.statistics')) return cb(null, [{ n: calls.length === 1 ? 1 : 0 }]);
+      cb(null);
+    } };
+    const api = funcs({ db }, block, '{ensureDbIndex:ensureDbIndex}');
+    await api.ensureDbIndex('operation_logs', 'idx_action_created', 'action, created_at');
+    eq('已有索引不重复创建', calls.length, 1);
+    await api.ensureDbIndex('operation_logs', 'idx_target_created', 'target, created_at');
+    eq('旧库缺失索引自动补齐', calls[2].sql, 'ALTER TABLE `operation_logs` ADD INDEX `idx_target_created` (target, created_at)');
+    db.query = (sql, args, cb) => {
+      if (typeof args === 'function') { cb = args; args = []; }
+      cb(sql.includes('information_schema.statistics') ? null : Object.assign(new Error('duplicate'), { code: 'ER_DUP_KEYNAME' }), sql.includes('information_schema.statistics') ? [{ n: 0 }] : []);
+    };
+    let resolved = false;
+    await api.ensureDbIndex('operation_logs', 'idx_created_at', 'created_at').then(() => { resolved = true; });
+    eq('并发建索引冲突可幂等忽略', resolved, true);
+  }
+  {
     const block = between(server, "app.post('/api/log'", '// 全局错误日志中间件');
+    eq('写日志接口显式鉴权', block.includes("app.post('/api/log', requireAuth"), true);
     let writeCb;
     let handler;
-    funcs({ app: { post(p, fn) { handler = fn; } }, logAction(action, type, detail, cb) { writeCb = cb; } }, block, 'null');
+    funcs({ app: { post(p, ...handlers) { handler = handlers[handlers.length - 1]; } }, requireAuth: (req, res, next) => next(), logAction(action, type, detail, cb) { writeCb = cb; } }, block, 'null');
     const res = response();
     handler({ body: { action: 'login', type: 'session' } }, res);
     eq('写入未完成前不返回成功', res.body, null);
@@ -154,6 +180,10 @@ function frontendEnv() {
     const block = between(html, 'function _logValue(', 'async function loadDeviceLogs(');
     const api = funcs({ _opDate: t => new Date(String(t).replace(' ', 'T')) }, block, '{_logDateMs:_logDateMs,_logRange:_logRange,_parseDeviceMessage:_parseDeviceMessage,_mergeLogRows:_mergeLogRows}');
     const csv = funcs({}, between(html, 'function _csvCell(', 'function exportLogs('), '{_csvCell:_csvCell}');
+    const opDetails = funcs({}, between(html, 'function _parseOpDetails(', 'function _csvCell('), '{_parseOpDetails:_parseOpDetails}');
+    eq('JSON null 详情归一为原始文本', opDetails._parseOpDetails('null'), { _raw: 'null' });
+    eq('JSON 数组详情归一为原始文本', opDetails._parseOpDetails('[]'), { _raw: '[]' });
+    eq('JSON 字符串详情归一为原始文本', opDetails._parseOpDetails('"text"'), { _raw: 'text' });
     const d = new Date(api._logDateMs('2026-11-29', true));
     eq('日期范围结束日补到 23:59:59', [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()], [2026, 11, 29, 23, 59, 59, 999]);
     eq('非法日期不被自动归一化', isNaN(api._logDateMs('2026-02-30 10:00')), true);
@@ -162,6 +192,7 @@ function frontendEnv() {
     eq('合并刷新按 id 去重且新记录在前', api._mergeLogRows([{ id: 5 }, { id: 4 }], [{ id: 6 }, { id: 5 }], true).map(x => x.id), [6, 5, 4]);
     eq('CSV 引号转义', csv._csvCell('a,"b"'), '"a,""b"""');
     eq('CSV 公式注入防护', csv._csvCell('=1+1'), '"\'=1+1"');
+    eq('CSV 制表符公式注入防护', csv._csvCell('\t=1+1'), '"\'\t=1+1"');
   }
   {
     const env = frontendEnv();
@@ -214,8 +245,10 @@ function frontendEnv() {
     const env = frontendEnv();
     env.s.p = 'operations';
     env.s.opLogs = [{ id: 7, action: 'login', target: 'session', details: '{"source":"127.0.0.1"}', created_at: '2026-11-29 10:00:00' }];
-    const block = between(html, 'function _csvCell(', 'async function loadOpLogs(');
-    const api = funcs({ s: env.s, document: env.doc, asList: x => Array.isArray(x) ? x : [], esc: String, escA: String, _opDate: t => new Date(String(t).replace(' ', 'T')), _opTone: () => '', _opSummary: () => '', timeAgo: () => 'now' }, block, '{_renderOpLogs:_renderOpLogs}');
+    const block = between(html, 'function _parseOpDetails(', 'async function loadOpLogs(');
+    const summary = funcs({}, between(html, 'function _opSummary(', 'function _parseOpDetails('), '{_opSummary:_opSummary}');
+    eq('登录摘要显示来源', summary._opSummary({ source: '127.0.0.1' }), '来源 127.0.0.1');
+    const api = funcs({ s: env.s, document: env.doc, asList: x => Array.isArray(x) ? x : [], esc: String, escA: String, _opDate: t => new Date(String(t).replace(' ', 'T')), _opTone: () => '', _opSummary: summary._opSummary, timeAgo: () => 'now' }, block, '{_renderOpLogs:_renderOpLogs}');
     api._renderOpLogs();
     eq('默认详情收起', env.nodes.opList.innerHTML.includes('id="opd7" style="display:none"'), true);
     const toggleBlock = between(html, 'function toggleOpDetail(', 'function toggleOpAutoRefresh()');
@@ -225,6 +258,9 @@ function frontendEnv() {
     env.s.opLogs.push({ id: 8, action: 'update', target: 'room', details: '{}', created_at: '2026-11-29 10:01:00' });
     api._renderOpLogs();
     eq('刷新后已展开详情保持展开', env.nodes.opList.innerHTML.includes('id="opd7" style="display:block"'), true);
+    env.s.opLogs.push({ id: 9, action: 'update', target: 'room', details: 'null', created_at: '2026-11-29 10:02:00' });
+    api._renderOpLogs();
+    eq('JSON null 详情不导致整页崩溃', env.nodes.opList.innerHTML.includes('id="opd9"'), true);
   }
   {
     const block = between(html, 'async function logAction(action, type, detail)', '// 【F-08】');

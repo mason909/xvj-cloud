@@ -178,7 +178,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   {
     const callbacks = [];
     let repaired = 0;
-    const env = { db: { query(sql, cb) { callbacks.push(cb); } }, repairPresetFilenames() { repaired++; }, console };
+    const env = { db: { query(sql, cb) { callbacks.push(cb); } }, ensureDbIndex: () => Promise.resolve(), repairPresetFilenames() { repaired++; }, console };
     const api = funcs(env, between(server, 'function initDatabase()', '// ==================== 版本管理 API'), '{initDatabase: initDatabase}');
     api.initDatabase();
     eq('DDL 未完成前不启动文件名修复', repaired, 0);

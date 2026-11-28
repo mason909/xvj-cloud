@@ -449,7 +449,7 @@ body.nav-off .brand-name{display:inline}
 .op-act.ok{background:#1f4d2e;color:#a7e8bd}
 .op-act.info{background:#1d3a4d;color:#a5d8f0}
 .op-tgt{flex-shrink:0;width:110px;color:#8ab4f8}
-.op-sum{color:#ccc;font-size:var(--fs-dense);word-break:break-all}
+.op-sum{flex:1;min-width:0;color:#ccc;font-size:var(--fs-dense);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .op-detail{margin:2px 0 6px 142px;padding:8px;background:#111;border-radius:4px;color:#9cdcfe;white-space:pre-wrap;word-break:break-all;max-height:280px;overflow:auto}
 /* 「详情」是这行唯一的展开入口，原先 #555 比行分隔线还暗，看不见等于没有 */
 .op-exp{flex-shrink:0;display:inline-flex;align-items:center;min-height:var(--tap);margin:-4px -6px;padding:0 6px;border-radius:4px;color:#9aa4b2;font-size:var(--fs-meta);cursor:pointer}
@@ -471,6 +471,7 @@ body.nav-off .brand-name{display:inline}
 .log-more{display:flex;justify-content:center;padding:12px}
 .log-empty{padding:30px;text-align:center;color:#666}
 @media(max-width:900px){.op-time{width:auto}.op-detail{margin-left:0}}
+@media(max-width:700px){.op-row{flex-wrap:wrap;gap:4px 8px}.op-act,.op-tgt{width:auto}.op-sum{flex-basis:100%;order:5}.op-exp{margin-left:auto}}
 </style>
 </head>
 <body>
@@ -8155,6 +8156,7 @@ function _opTone(action) {
 
 // details 是自由 JSON，字段随 action 而异：挑"身份 + 关键计数"拼一行摘要，全量留在展开区。
 function _opSummary(d) {
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return '—';
     var bits = [];
     // 人话名打头：试播两条带 room + room_id，其余房间/店铺/设备类审计带 name + id。
     // 机器 id 排在人话名之后只作兜底 —— 让它抢先，列表里就会满屏 room_1773… / 40 位指纹，现场分不清点的是哪间包厢。
@@ -8174,6 +8176,7 @@ function _opSummary(d) {
     if (d.devices_unbound != null) bits.push('解绑 ' + d.devices_unbound + ' 台');
     if (d.removed_materials != null) bits.push('连带 ' + d.removed_materials + ' 个素材');
     if (d.reason) bits.push(String(d.reason));
+    if (d.source) bits.push('来源 ' + String(d.source));
     // error/api 那类审计带的是 {method, path, error}：不拼出来的话整行只有「—」，得点开才看得见
     if (d.method && d.path) bits.push(d.method + ' ' + d.path);
     if (d.error) bits.push(String(d.error));
@@ -8181,9 +8184,20 @@ function _opSummary(d) {
     return bits.length ? bits.join(' · ') : '—';
 }
 
+function _parseOpDetails(raw) {
+    if (raw == null || raw === '') return {};
+    try {
+        var value = JSON.parse(raw);
+        if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+        return { _raw: typeof value === 'string' ? value : JSON.stringify(value) };
+    } catch (e) {
+        return { _raw: String(raw) };
+    }
+}
+
 function _csvCell(value) {
     var text = String(value == null ? '' : value);
-    if (/^[=+\-@]/.test(text)) text = "'" + text;
+    if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
     return '"' + text.replace(/"/g, '""') + '"';
 }
 
@@ -8239,16 +8253,16 @@ function _renderOpLogs() {
     if (!rows.length) { container.innerHTML = '<div class="empty">没有匹配的记录</div>'; return; }
     var h = '';
     rows.forEach(function(r) {
-        var d = {};
-        try { d = r.details ? JSON.parse(r.details) : {}; } catch (e) { d = { _raw: String(r.details) }; }
+        var d = _parseOpDetails(r.details);
         var dt = _opDate(r.created_at);
         var id = String(r.id);
         var open = !!s._opOpen[id];
+        var summary = _opSummary(d);
         h += '<div class="op-row">'
             + '<span class="op-time"' + (dt ? ' title="' + escA(dt.toLocaleString()) + '"' : '') + '>' + esc(timeAgo(r.created_at)) + '</span>'
             + '<span class="op-act' + _opTone(r.action) + '">' + esc(r.action || '-') + '</span>'
             + '<span class="op-tgt">' + esc(r.target || '-') + '</span>'
-            + '<span class="op-sum">' + esc(_opSummary(d)) + '</span>'
+            + '<span class="op-sum" title="' + escA(summary) + '">' + esc(summary) + '</span>'
             + '<span class="op-exp" data-id="' + escA(id) + '" onclick="toggleOpDetail(this)">详情</span></div>';
         h += '<pre class="op-detail" id="opd' + escA(id) + '" style="display:' + (open ? 'block' : 'none') + '">' + esc(JSON.stringify(d, null, 2)) + '</pre>';
     });

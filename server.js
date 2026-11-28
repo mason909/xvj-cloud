@@ -270,7 +270,13 @@ function logAction(action, target, details, cb) {
   else if (details !== undefined && details !== null) {
     try { detailJson = JSON.stringify(details); } catch (e) { detailJson = String(details); }
   }
-  if (detailJson && detailJson.length > 60000) detailJson = detailJson.slice(0, 60000) + '…(截断)';
+  if (detailJson && Buffer.byteLength(detailJson, 'utf8') > 65535) {
+    const suffix = '…(截断)';
+    const buf = Buffer.from(detailJson, 'utf8');
+    let end = 65535 - Buffer.byteLength(suffix, 'utf8');
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+    detailJson = buf.subarray(0, end).toString('utf8') + suffix;
+  }
   const done = err => {
     if (err) console.error('日志记录失败:', err.message);
     if (cb) cb(err);
@@ -279,6 +285,19 @@ function logAction(action, target, details, cb) {
     db.query("INSERT INTO operation_logs (action, target, details) VALUES (?, ?, ?)",
       [clampStr(typeof action === 'string' ? action.trim() : '', 50), clampStr(typeof target === 'string' ? target.trim() : '', 50), detailJson], done);
   } catch (e) { done(e); }
+}
+
+function ensureDbIndex(table, index, columns) {
+  return new Promise((resolve, reject) => {
+    db.query("SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?", [table, index], (err, rows) => {
+      if (err) return reject(err);
+      if (rows && rows[0] && Number(rows[0].n) > 0) return resolve();
+      db.query('ALTER TABLE `' + table + '` ADD INDEX `' + index + '` (' + columns + ')', indexErr => {
+        if (indexErr && indexErr.code !== 'ER_DUP_KEYNAME') return reject(indexErr);
+        resolve();
+      });
+    });
+  });
 }
 
 // operation_logs 保留策略：每小时清一次 30 天前的记录（分批防大事务）
@@ -5026,7 +5045,11 @@ function initDatabase() {
         UNIQUE KEY unique_pad_token (token_hash)
       )
     `)
-  ]).then(() => {
+  ]).then(() => Promise.all([
+    ensureDbIndex('operation_logs', 'idx_action_created', 'action, created_at'),
+    ensureDbIndex('operation_logs', 'idx_target_created', 'target, created_at'),
+    ensureDbIndex('operation_logs', 'idx_created_at', 'created_at')
+  ])).then(() => {
     console.log('✅ 数据库初始化完成');
     repairPresetFilenames();
   }).catch(err => {
@@ -5255,7 +5278,7 @@ app.post('/api/versions/:id/push-to-all', (req, res) => {
 });
 
 // 操作日志接口
-app.post('/api/log', (req, res) => {
+app.post('/api/log', requireAuth, (req, res) => {
   const { action, type, detail } = req.body || {};
   if (typeof action !== 'string' || !action.trim() || typeof type !== 'string' || !type.trim()) return res.status(400).json({ error: 'action and type are required' });
   logAction(action, type, detail, err => {
