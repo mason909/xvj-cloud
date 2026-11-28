@@ -83,12 +83,15 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     ],
     pm: [{ url: '/b.webm' }]
   };
-  const renderApi = new Function('s', 'document', 'esc', 'escA', 'escJsA', '_presetUrlSet', renderBlock + '\nreturn {setMaterialQuery, setMaterialSort, setMaterialFilter, rm};')(
+  const renderApi = new Function('s', 'document', 'esc', 'escA', 'escJsA', '_presetUrlSet', renderBlock + '\nreturn {setMaterialQuery, setMaterialSort, setMaterialFilter, rm, _resolutionBadge};')(
     state, { getElementById: id => elements[id] }, String, String, String, () => new Set((state.pm || []).map(p => p.url))
   );
   renderApi.rm();
   eq('默认最新上传排序', grid.innerHTML.indexOf('beta.webm') < grid.innerHTML.indexOf('gamma.mp4'), true);
   eq('分辨率角标格式化为宽×高', grid.innerHTML.includes('<span class="card-res">1920×1080</span>'), true);
+  eq('无分辨率时不显示空角标', renderApi._resolutionBadge(''), '');
+  eq('房间映射保留分辨率字段', src.includes('resolution: m.resolution'), true);
+  eq('房间缩略图使用分辨率角标容器', src.includes("<div class=\"card-pv\">' + t + '</div>"), true);
   eq('分辨率角标定位在缩略图左下角', /\.card-res\{[^}]*left:6px;[^}]*bottom:6px;/.test(src), true);
   eq('结果计数只统计当前文件夹', count.textContent, '显示 3 / 3 个');
   renderApi.setMaterialQuery('ALPHA');

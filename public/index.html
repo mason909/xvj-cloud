@@ -1354,6 +1354,11 @@ function setMaterialQuery(value) { s._materialQuery = String(value || ''); rm();
 function setMaterialSort(value) { s._materialSort = value || 'newest'; rm(); }
 function setMaterialFilter(value) { s._materialFilter = value || 'all'; rm(); }
 
+function _resolutionBadge(value) {
+    var m = String(value || '').match(/(\d+)\s*[,x×]\s*(\d+)/i);
+    return m ? '<span class="card-res">' + escA(m[1] + '×' + m[2]) + '</span>' : '';
+}
+
 function rm() {
     var g = document.getElementById('g');
     var ps = _presetUrlSet();
@@ -1386,8 +1391,7 @@ function rm() {
         } else {
             thumb = x.url ? '<img src="' + escA(x.url) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">?</div>';
         }
-        var resMatch = String(x.resolution || '').match(/(\d+)\s*[,x×]\s*(\d+)/i);
-        if (resMatch) thumb += '<span class="card-res">' + escA(resMatch[1] + '×' + resMatch[2]) + '</span>';
+        thumb += _resolutionBadge(x.resolution);
         h += '<div class="card ' + (sel ? 'selected' : '') + (isPreset ? ' card-presetted' : '') + '">';
         h += '<input type="checkbox" class="card-check" ' + (sel ? 'checked' : '') + ' onclick="event.stopPropagation();tc(\'' + escJsA(x.id) + '\')">';
         h += '<button class="card-del" title="删除素材（会先列出有多少预设和房间在用它）" onclick="dm(event,\'' + escJsA(x.id) + '\')">×</button>';
@@ -1711,8 +1715,7 @@ function prm() {
         var t = kind === 'video' ? (thumbUrl ? '<img src="' + escA(thumbUrl) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">▶</div>')
             : kind === 'audio' ? '<div class="card-thumb">♪</div>'
             : (url ? '<img src="' + escA(url) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">?</div>');
-        var resMatch = String(x.resolution || '').match(/(\d+)\s*[,x×]\s*(\d+)/i);
-        if (resMatch) t += '<span class="card-res">' + escA(resMatch[1] + '×' + resMatch[2]) + '</span>';
+        t += _resolutionBadge(x.resolution);
         h += '<div class="card"><button class="card-del" title="删除预设（会先列出有多少房间在用它）" onclick="dpm(event,\'' + escJsA(x.id) + '\')">×</button>';
         h += '<div class="card-pv" title="单击预览（Esc 关闭）" data-pv-url="' + escA(url) + '" data-pv-type="' + escA(kind) + '" data-pv-thumb="' + escA(thumbUrl) + '">' + t + '</div>';
         h += '<div class="card-name" title="' + escA(x.filename || '') + '">' + esc(x.filename) + '</div></div>';
@@ -2330,7 +2333,7 @@ function rmDevice() {
             var m = s.pm ? s.pm.find(function(x) { return x.id === mid }) : null;
             // 再从素材库查找（「推送到房间」写的就是素材库 id，两条路都可能进映射）
             if (!m) m = s.ms.find(function(x) { return x.id === mid });
-            if (m) all.push({id: m.id, filename: m.filename || m.name, url: m.url, type: m.type, thumbnail: m.thumbnail});
+            if (m) all.push({id: m.id, filename: m.filename || m.name, url: m.url, type: m.type, thumbnail: m.thumbnail, resolution: m.resolution});
             else unresolved.push(mid);
         });
     }
@@ -2373,10 +2376,11 @@ function rmDevice() {
             var type = m.type || (onDevice ? 'video' : 'image');
             var thumbUrl = m.thumbnail ? (m.thumbnail.startsWith('/') ? m.thumbnail : m.thumbnail) : null;
             var t = type === 'video' ? (thumbUrl ? '<img src="' + escA(thumbUrl) + '">' : '<div class="card-thumb">▶</div>') : (m.url ? '<img src="' + escA(m.url) + '">' : '<div class="card-thumb">?</div>');
+            t += _resolutionBadge(m.resolution);
             var playable = onDevice;
             h2 += '<div class="card"' + (playable
                 ? ' data-pv-mid="' + escA(m.id) + '" style="cursor:pointer" title="单击：在这扇窗对应的设备画面上播一遍，播完自动回到原画面（只播设备本机已有的素材，不改任何配置）" onclick="pvMat(\'' + escJsA(m.id) + '\')"'
-                : '') + '><button class="card-del" title="从这间房移除该素材（会通知设备）" onclick="rmRoomMat(event,\'' + escJsA(m.id) + '\')">×</button><div>' + t + '</div><div class="card-name" title="' + escA(name) + '">' + esc(name) + '</div></div>';
+                : '') + '><button class="card-del" title="从这间房移除该素材（会通知设备）" onclick="rmRoomMat(event,\'' + escJsA(m.id) + '\')">×</button><div class="card-pv">' + t + '</div><div class="card-name" title="' + escA(name) + '">' + esc(name) + '</div></div>';
         });
     }
     h2 += '</div>';
