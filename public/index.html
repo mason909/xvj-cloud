@@ -22,6 +22,15 @@
 --fs-icon:calc(24px * var(--u));
 --fs-hero:calc(48px * var(--u));
 --tap:28px;
+--win-action-surface:0 0% 13%;
+--win-action-raised:0 0% 16%;
+--win-action-border:0 0% 22%;
+--win-action-text:0 0% 74%;
+--win-action-muted:0 0% 60%;
+--win-action-hover:0 0% 20%;
+--win-action-accent:348 82% 60%;
+--win-action-success:145 63% 49%;
+--win-action-warning:38 92% 50%;
 /* 编辑器高度 = 100vh 减去它上方那叠固定行（顶栏 + 内容内边距 + 房间卡 + 工作台开关行 + 场景行 + 文件夹 tab）。
    280 是这几行的实测和，不是随手写的数：上面任何一行改了高度，都要回来对一次这个值。 */
 --editor-inset:280px;
@@ -212,6 +221,28 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .win-prop-row input:focus,.win-prop-row select:focus{outline:none;border-color:#e94560}
 .win-prop-row .lock-btn{background:#2a2a2a;border:1px solid #3a3a3a;color:#888;border-radius:4px;padding:3px 8px;font-size:var(--fs-micro);cursor:pointer}
 .win-prop-row .lock-btn.active{background:rgba(233,69,96,0.2);border-color:#e94560;color:#e94560}
+.win-actions{flex-shrink:0;background:hsl(var(--win-action-surface));border:1px solid hsl(var(--win-action-border));border-radius:8px;overflow:hidden}
+.win-actions-status{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;padding:7px 9px;background:hsl(var(--win-action-raised));border-bottom:1px solid hsl(var(--win-action-border))}
+.win-save-state{display:inline-flex;align-items:center;gap:6px;min-width:0;color:hsl(var(--win-action-muted));font-size:var(--fs-micro);line-height:1.4}
+.win-save-state::before{content:"";width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:currentColor;box-shadow:0 0 0 3px hsl(var(--win-action-border)/.55)}
+.win-save-state[data-state="saving"]{color:hsl(var(--win-action-warning))}
+.win-save-state[data-state="saved"]{color:hsl(var(--win-action-success))}
+.win-save-state[data-state="error"]{color:hsl(var(--win-action-accent))}
+.win-save-state[data-state="saving"]::before{animation:winSavePulse 1s ease-in-out infinite}
+.win-actions-hint{flex-shrink:0;color:hsl(var(--win-action-muted));font-size:var(--fs-micro);opacity:.9}
+.win-action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding:8px}
+.win-action-group{padding:8px;border-top:1px solid hsl(var(--win-action-border))}
+.win-action-group .win-action-grid{padding:0}
+.win-action-label{margin-bottom:6px;color:hsl(var(--win-action-muted));font-size:var(--fs-micro);font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.win-action-btn{appearance:none;min-width:0;height:30px;padding:0 6px;border:1px solid hsl(var(--win-action-border));border-radius:5px;background:hsl(var(--win-action-raised));color:hsl(var(--win-action-text));font-family:inherit;font-size:var(--fs-micro);line-height:1;white-space:nowrap;cursor:pointer;overflow:hidden;text-overflow:ellipsis;transition:background .15s ease,border-color .15s ease,color .15s ease,transform .06s ease}
+.win-action-btn:hover:not(:disabled){background:hsl(var(--win-action-hover));border-color:hsl(var(--win-action-muted));color:#fff}
+.win-action-btn:active:not(:disabled){transform:translateY(1px);background:hsl(var(--win-action-border))}
+.win-action-btn:focus-visible{outline:2px solid hsl(var(--win-action-accent));outline-offset:1px}
+.win-action-btn:disabled{opacity:.46;cursor:not-allowed}
+.win-action-btn.win-action-wide{grid-column:1/-1;background:transparent;border-style:dashed;color:hsl(var(--win-action-muted))}
+.win-action-btn.win-action-wide:hover:not(:disabled){color:hsl(var(--win-action-accent));border-color:hsl(var(--win-action-accent));background:hsl(var(--win-action-accent)/.08)}
+@keyframes winSavePulse{0%,100%{opacity:.45}50%{opacity:1}}
+@media(prefers-reduced-motion:reduce){.win-save-state[data-state="saving"]::before{animation:none}.win-action-btn{transition:none}}
 .win-canvas-info{position:absolute;bottom:8px;left:10px;background:rgba(0,0,0,0.7);color:#888;font-size:var(--fs-micro);padding:3px 8px;border-radius:4px;pointer-events:none;z-index:10}
 /* 吸附：画布右上角的独立开关 + 命中时贴在目标线上的 1px 辅助线（只在拖动期间存在） */
 .win-snap-tools{position:absolute;top:8px;right:10px;z-index:11;display:flex;align-items:center;gap:6px}
@@ -5332,11 +5363,33 @@ function renderWinEditorFull() {
         + '<button class="win-item-del" title="删除这个窗口" onclick="delWin(event,\'' + escJsA(w.id) + '\')">×</button></div>'; }); }
     h += '</div></div>';
     var _saveText = s._winSaveState === 'saving' ? '保存中…' : (s._winSaveState === 'error' ? '保存失败 · 点保存重试' : (s._winSaveState === 'saved' ? '已保存' : '无未保存改动'));
-    h += '<div style="display:flex;flex-wrap:wrap;gap:4px;padding:6px 0;color:#888;font-size:var(--fs-micro)"><span id="winSaveState">' + esc(_saveText) + '</span><button class="lock-btn" onclick="undoWin()" title="撤销 Ctrl+Z">撤销</button><button class="lock-btn" onclick="redoWin()" title="重做 Ctrl+Y">重做</button><button class="lock-btn" onclick="copyWin()" title="复制选中窗口 Ctrl+C">复制</button><button class="lock-btn" onclick="pasteWin()" title="粘贴 Ctrl+V">粘贴</button></div>';
-    if (s._selWin) {
-        h += '<div style="display:flex;flex-wrap:wrap;gap:4px;padding-bottom:6px"><button class="lock-btn" onclick="_winLayer(\'bottom\')">置底</button><button class="lock-btn" onclick="_winLayer(\'down\')">下移</button><button class="lock-btn" onclick="_winLayer(\'up\')">上移</button><button class="lock-btn" onclick="_winLayer(\'top\')">置顶</button></div>';
-        h += '<div style="display:flex;flex-wrap:wrap;gap:4px;padding-bottom:6px"><button class="lock-btn" onclick="_winAlign(\'left\')">左齐</button><button class="lock-btn" onclick="_winAlign(\'hcenter\')">水平居中</button><button class="lock-btn" onclick="_winAlign(\'right\')">右齐</button><button class="lock-btn" onclick="_winAlign(\'top\')">顶齐</button><button class="lock-btn" onclick="_winAlign(\'vcenter\')">垂直居中</button><button class="lock-btn" onclick="_winAlign(\'bottom\')">底齐</button><button class="lock-btn" onclick="_winDistribute()">水平等距</button></div>';
-    }
+    var hasSel = !!(s._selWin && wins.some(function(w) { return w.id === s._selWin.id; }));
+    var _ab = function(label, handler, disabled, title, wide) {
+        return '<button type="button" class="win-action-btn' + (wide ? ' win-action-wide' : '') + '" onclick="' + handler + '" title="' + escA(title || label) + '"' + (disabled ? ' disabled' : '') + '>' + esc(label) + '</button>';
+    };
+    h += '<section class="win-actions" aria-label="窗口编辑操作">';
+    h += '<div class="win-actions-status"><span id="winSaveState" class="win-save-state" aria-live="polite" data-state="' + escA(s._winSaveState) + '">' + esc(_saveText) + '</span><span class="win-actions-hint">' + (hasSel ? '已选 1 个窗口' : '未选窗口') + '</span></div>';
+    h += '<div class="win-action-grid win-history-grid">'
+        + _ab('撤销', 'undoWin()', !_winUndo.length, '撤销 Ctrl+Z')
+        + _ab('重做', 'redoWin()', !_winRedo.length, '重做 Ctrl+Y')
+        + _ab('复制', 'copyWin()', !hasSel, '复制选中窗口 Ctrl+C')
+        + _ab('粘贴', 'pasteWin()', !s._winClipboard, '粘贴 Ctrl+V')
+        + '</div>';
+    h += '<div class="win-action-group"><div class="win-action-label">层级</div><div class="win-action-grid">'
+        + _ab('置底', '_winLayer(\'bottom\')', !hasSel, '移到最底层')
+        + _ab('下移', '_winLayer(\'down\')', !hasSel, '向下移动一层')
+        + _ab('上移', '_winLayer(\'up\')', !hasSel, '向上移动一层')
+        + _ab('置顶', '_winLayer(\'top\')', !hasSel, '移到最顶层')
+        + '</div></div>';
+    h += '<div class="win-action-group"><div class="win-action-label">对齐与分布</div><div class="win-action-grid">'
+        + _ab('左齐', '_winAlign(\'left\')', !hasSel, '左边缘对齐')
+        + _ab('水平居中', '_winAlign(\'hcenter\')', !hasSel, '在画布中水平居中')
+        + _ab('右齐', '_winAlign(\'right\')', !hasSel, '右边缘对齐')
+        + _ab('顶齐', '_winAlign(\'top\')', !hasSel, '上边缘对齐')
+        + _ab('垂直居中', '_winAlign(\'vcenter\')', !hasSel, '在画布中垂直居中')
+        + _ab('底齐', '_winAlign(\'bottom\')', !hasSel, '下边缘对齐')
+        + _ab('水平等距', '_winDistribute()', wins.length < 3, '三个及以上窗口水平等距排列', true)
+        + '</div></div></section>';
     h += '<div class="win-prop-panel" id="winPropPanel"><div class="win-prop-title">属性</div>';
     if (s._selWin) {
         var w = s._selWin, ct = w.content || {};
@@ -6244,8 +6297,8 @@ function _clampWinGeom(w) {
 function _renderWinSaveState() {
     var el = document.getElementById('winSaveState');
     if (!el) return;
+    el.dataset.state = s._winSaveState;
     el.textContent = s._winSaveState === 'saving' ? '保存中…' : (s._winSaveState === 'error' ? '保存失败 · 点保存重试' : (s._winSaveState === 'saved' ? '已保存' : '无未保存改动'));
-    el.style.color = s._winSaveState === 'error' ? '#e94560' : '#888';
 }
 var _winUndo = [], _winRedo = [], _winUndoAt = 0, _winUndoKey = '';
 function _winClearHistory() {
