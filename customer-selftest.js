@@ -44,6 +44,7 @@ function loadRoute(start, end, responder, extra) {
     queryConnection: (c, sql, params) => c.query(sql, params),
     logAction: (...args) => logs.push(args),
     publishToDeviceCommand: (...args) => { events.push('publish'); published.push(args); },
+    publishAuthRevoked: (...args) => { events.push('revoke'); },
     normalizeStoreName: nameApi.normalizeStoreName,
     normalizeRoomName: nameApi.normalizeRoomName,
     guardPresetWrite: (res, work) => work(),
@@ -196,7 +197,7 @@ const nameApi = new Function(between(server, 'function normalizeStoreName(', "ap
     }, { padPairCodes: new Map() });
     const res = await invoke(route, { params: { id: 'r1' } });
     eq('删房成功返回解绑设备数', [res.statusCode, res.body.devices_unbound], [200, 1]);
-    eq('停播命令在事务提交后发', route.events.slice(-2), ['commit', 'publish']);
+    eq('停播与撤销授权在事务提交后发', route.events.slice(-3), ['commit', 'publish', 'revoke']);
     eq('删房按设备→PAD→房间顺序清理', route.calls.filter(x => /^(UPDATE devices|DELETE FROM room_pads|DELETE FROM rooms)/.test(x.sql)).map(x => x.sql.startsWith('UPDATE') ? x.sql.split(' ')[0] + ':' + x.sql.split(' ')[1] : x.sql.split(' ')[0] + ':' + x.sql.split(' ')[2]), ['UPDATE:devices', 'DELETE:room_pads', 'DELETE:rooms']);
   }
 
@@ -348,7 +349,7 @@ const nameApi = new Function(between(server, 'function normalizeStoreName(', "ap
     const gate = deferred(), details = { a: deferred(), b: deferred() };
     let resets = 0, paints = 0;
     const env = { s, localStorage: { setItem() {} }, _resetWinEditorState: async () => { resets++; await gate.promise; },
-      _wpLearnReset() {}, _padStopPoll() {}, _padBegin() {}, rd() {}, rmDevice() { paints++; },
+      _wpLearnReset() {}, _padStopPoll() {}, _padBegin() {}, rd() {}, rmDevice() { paints++; }, _winClearHistory() {},
       apiGet: url => details[url.split('/').pop()].promise, console };
     const api = funcs(env, between(html, 'var _roomSelectSeq = 0;', '// 【F-06c】'), '{sr: sr}');
     const a = api.sr('a'), b = api.sr('b');
@@ -379,7 +380,7 @@ const nameApi = new Function(between(server, 'function normalizeStoreName(', "ap
     const s = { df: 'A', rooms: [{ id: 'r1' }, { id: 'r2' }], rf: 'r2' }, pending = deferred();
     const removed = [];
     const env = { s, confirm: () => true, apiCall: () => pending.promise, localStorage: { removeItem: v => removed.push(v) },
-      _clearRoomDrafts() {}, lr: async () => {}, alert() {} };
+      _clearRoomDrafts() {}, lr: async () => {}, alert() {}, _winUndoKey: '', _winClearHistory() {} };
     const api = funcs(env, between(html, 'async function dr(e, id)', '// 同一房间的配置写入'), '{dr: dr}');
     const work = api.dr({ stopPropagation() {} }, 'r1');
     pending.resolve({ success: true });

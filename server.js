@@ -2668,7 +2668,7 @@ function deviceFrames(id) {
 // ==================== API 接口 ====================
 
 // 【S-05a】 获取设备列表（支持按 room_id 筛选）
-app.get('/api/devices', (req, res) => {
+app.get('/api/devices', requireAuth, (req, res) => {
   const roomId = req.query.room_id;
   let sql = 'SELECT * FROM devices ORDER BY online_time DESC';
   let params = [];
@@ -4427,6 +4427,12 @@ app.get('/api/room-materials-v2/:roomId', (req, res) => {
               }
             });
 
+            const missingIds = idList.filter(id => !merged[id]);
+            if (missingIds.length) {
+              console.error('room-materials-v2 悬空素材引用:', roomId, missingIds.join(','));
+              return res.status(409).json({ error: '房间配置引用了不存在的素材，已停止同步', missing_ids: missingIds });
+            }
+
             // 按 scene-prefixed folder 分组（"A01", "B01"），与 APK syncRoomMaterials 的 lookup 格式对齐
             // 键归一化走 prefixedFolderKey：DB 里万一是 "A01"（前端某条路径写过带前缀的键），
             // 直接 'A'+folderNum 会产出 "AA01"，设备按 A01 查不到 → 该文件夹永远"同步不完"
@@ -4912,7 +4918,7 @@ app.delete('/api/rooms/:id', (req, res) => {
     if (!rooms.length) return { status: 404, error: '房间不存在' };
     const room = rooms[0];
     const devs = await queryConnection(conn, 'SELECT id, fingerprint FROM devices WHERE room_id = ? FOR UPDATE', [id]);
-    await queryConnection(conn, 'UPDATE devices SET room_id = NULL WHERE room_id = ?', [id]);
+    await queryConnection(conn, "UPDATE devices SET room_id = NULL, authorized = 0, status = 'deauthorized' WHERE room_id = ?", [id]);
     await queryConnection(conn, 'DELETE FROM room_pads WHERE room_id = ?', [id]);
     await queryConnection(conn, 'DELETE FROM rooms WHERE id = ?', [id]);
     return { success: true, name: room.name, store_name: room.store_name, bound: devs || [] };
@@ -4920,7 +4926,10 @@ app.delete('/api/rooms/:id', (req, res) => {
     if (err) return res.status(500).json({ error: err.message });
     if (result.error) return res.status(result.status).json({ error: result.error });
     padPairCodes.delete(id);
-    result.bound.forEach(d => publishToDeviceCommand(d, { action: 'stop' }));
+    result.bound.forEach(d => {
+      publishToDeviceCommand(d, { action: 'stop' });
+      publishAuthRevoked(d.id, '房间已删除');
+    });
     logAction('delete', 'room', {
       id, name: result.name, store_name: result.store_name, devices_unbound: result.bound.length
     });
