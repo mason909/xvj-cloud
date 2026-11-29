@@ -20,10 +20,12 @@ const names = ['_psCell', '_psTableOf', '_psSnap',
   '_psDraftOf', '_psTableHtml', 'psSet', 'psSetHdmi', 'psSetDmx', 'psSetLogo',
   // 自动保存：psSet 改完就排防抖，_psSaveSnap 才是真正落库的那一段（读后写 + 合并 + 基线回填）
   '_psAutoSaveSoon', '_psSnapForSave', '_psMergePair', '_psAdoptMerged', '_psSaveSnap',
+  // 三张表共用的按房间写队列（保存成功后回填 rev）
+  '_queueRoomSave', '_applyRoomRev',
   // 切表：四张表都改动即保存，两个退出函数只需把状态与学习清干净，不再弹确认框
   '_exitPsMode', '_wpDirty', '_wpHwSnap', '_wpCodeSnap', '_exitWpMode', '_exitTableModes'];
 const consts = src.match(/^var (PS_ORDERS|WP_SOURCES|TABLE_AUTO_SAVE_MS|_wpAutoTimer|_psAutoTimer) = .*$/gm).join('\n');
-const code = consts + '\n' + names.map(grab).join('\n');
+const code = 'var _roomSaveQueues = new Map();\n' + consts + '\n' + names.map(grab).join('\n');
 
 const esc = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const escA = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');

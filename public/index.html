@@ -920,6 +920,8 @@ function doSyncRoom(roomId) {
 // 预览是唯一例外，它走 createPlayer(url, type, container)——内部同样先 stopPreview()。
 // 结论：任何人往 #mc 里塞东西，只允许 setMc()/openModal()/createPlayer() 三个入口。
 var _modalAutoTimer = null;
+var _modalSeq = 0;          // 弹层代次：关闭/换弹层后，在飞的副屏与截图轮询不得再接管
+var _deviceModalOp = 0;     // 设备操作代次：后一次副屏/截图操作使前一次全程失效
 
 function stopPreview() {
     var v = document.getElementById('pvVid');
@@ -936,17 +938,26 @@ function setMc(html) {
     document.getElementById('mc').innerHTML = html;
 }
 
-function openModal(html) {
+function openModal(html, token) {
     clearTimeout(_modalAutoTimer);
     _modalAutoTimer = null;
+    // 设备轮询先取令牌再发请求，回包时用原令牌打开弹层；令牌已过期就不能重新弹窗。
+    if (token == null) _modalSeq++;
+    else if (token !== _modalSeq) return false;
+    auxPollStop();
+    shotPollStop();
     setMc(html);
     document.getElementById('m').classList.add('show');
+    return true;
 }
 
 function closeModal() {
+    _modalSeq++;
     clearTimeout(_modalAutoTimer);
     _modalAutoTimer = null;
     stopPreview();
+    auxPollStop();
+    shotPollStop();
     document.getElementById('m').classList.remove('show');
 }
 
@@ -2071,6 +2082,7 @@ function _clearRoomDrafts() {
     s._logoNote = '';
     s._pad = null;
     s._winBaseRev = '';
+    _winClearHistory();
     _padStopPoll();
 }
 async function sr(id) {
@@ -2138,6 +2150,8 @@ async function dr(e, id) {
         s.rf = '';
         localStorage.removeItem('xroom');
         _clearRoomDrafts();
+    } else if (_winUndoKey && _winUndoKey.indexOf(id + '|') === 0) {
+        _winClearHistory();   // 删除非当前房间时，也只清属于该房的历史，不动正在编辑的房间
     }
     s.rooms = (s.rooms || []).filter(function(r) { return r.id !== id; });
     await lr();
@@ -2145,6 +2159,19 @@ async function dr(e, id) {
 
 // 同一房间的配置写入共用一条队列：窗口保存、编辑器浮层和 LOGO 网格都不能交叠，
 // 否则服务端的“读整份 config → 改一部分 → 写回”会互相覆盖并触发版本冲突。
+// 三张编辑表共用的按房间串行写队列：GET→PUT 整段都在队列内，后一笔才能读到前一笔的落库结果。
+// 窗口保存仍走带 baseRev 的 CAS 队列；三张表保存成功后回填 rev，随后的窗口保存即可用上新基线。
+var _roomSaveQueues = new Map();
+function _queueRoomSave(roomId, run) {
+    var previous = _roomSaveQueues.get(roomId) || Promise.resolve();
+    var task = previous.then(run, run);   // 前一笔失败不阻塞后一笔
+    var tail = task.then(function () {}, function () {});
+    _roomSaveQueues.set(roomId, tail);
+    tail.then(function () {
+        if (_roomSaveQueues.get(roomId) === tail) _roomSaveQueues.delete(roomId);
+    });
+    return task;
+}
 var _winSaveTail = Promise.resolve();
 var _winSaveLastAt = 0;
 var _winSaveGapMs = 350;
@@ -3655,8 +3682,11 @@ function _wpAutoSaveCodes(okMsg, soft) {
                 return apiCall('/api/rooms/' + encodeURIComponent(snap.roomId), {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ config: JSON.stringify(cfg) })
-                }).then(function () { return cfg; });
+                    body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: roomObj.config_rev })
+                }).then(function (saved) {
+                    _applyRoomRev(snap.roomId, saved && saved.config_rev);
+                    return cfg;
+                });
             })
             .then(function (cfg) {
                 var idx = s.rooms.findIndex(function (x) { return x.id === snap.roomId; });
@@ -3673,7 +3703,7 @@ function _wpAutoSaveCodes(okMsg, soft) {
                 renderWpEditor();
             });
     };
-    s._wpSaveQ = (s._wpSaveQ || Promise.resolve()).then(job, job);   // 前一次失败也要接着排
+    s._wpSaveQ = _queueRoomSave(snap.roomId, job);   // 与播放设置、LOGO 共用该房的串行队列
     return s._wpSaveQ;
 }
 
@@ -3745,8 +3775,11 @@ function _wpSaveSnap(snap) {
                 return apiCall('/api/rooms/' + encodeURIComponent(snap.roomId), {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ config: JSON.stringify(cfg) })
-                }).then(function () { return cfg; });
+                    body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: roomObj.config_rev })
+                }).then(function (saved) {
+                    _applyRoomRev(snap.roomId, saved && saved.config_rev);
+                    return cfg;
+                });
             })
             .then(function (cfg) {
                 var idx = s.rooms.findIndex(function (x) { return x.id === snap.roomId; });
@@ -3773,7 +3806,7 @@ function _wpSaveSnap(snap) {
                 return e;
             });
     };
-    s._wpSaveQ = (s._wpSaveQ || Promise.resolve()).then(job, job);
+    s._wpSaveQ = _queueRoomSave(snap.roomId, job);
     return s._wpSaveQ;
 }
 
@@ -4425,8 +4458,11 @@ function _psSaveSnap(snap) {
                 return apiCall('/api/rooms/' + encodeURIComponent(snap.roomId), {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ config: JSON.stringify(cfg) })
-                }).then(function () { return cfg; });
+                    body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: roomObj.config_rev })
+                }).then(function (saved) {
+                    _applyRoomRev(snap.roomId, saved && saved.config_rev);
+                    return cfg;
+                });
             })
             .then(function (cfg) {
                 var idx = s.rooms.findIndex(function (x) { return x.id === snap.roomId; });
@@ -4450,7 +4486,7 @@ function _psSaveSnap(snap) {
                 return e;
             });
     };
-    s._psSaveQ = (s._psSaveQ || Promise.resolve()).then(job, job);
+    s._psSaveQ = _queueRoomSave(snap.roomId, job);
     return s._psSaveQ;
 }
 
@@ -4969,8 +5005,11 @@ function _logoSaveSnap(snap) {
                 return apiCall('/api/rooms/' + encodeURIComponent(snap.roomId), {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ config: JSON.stringify(cfg) })
-                }).then(function () { return cfg; });
+                    body: JSON.stringify({ config: JSON.stringify(cfg), baseRev: roomObj.config_rev })
+                }).then(function (saved) {
+                    _applyRoomRev(snap.roomId, saved && saved.config_rev);
+                    return cfg;
+                });
             })
             .then(function (cfg) {
                 var idx = s.rooms.findIndex(function (x) { return x.id === snap.roomId; });
@@ -4991,7 +5030,7 @@ function _logoSaveSnap(snap) {
                 return e;
             });
     };
-    s._logoSaveQ = (s._logoSaveQ || Promise.resolve()).then(job, job);
+    s._logoSaveQ = _queueRoomSave(snap.roomId, job);
     return s._logoSaveQ;
 }
 
@@ -6551,7 +6590,10 @@ function _winClearHistory() {
 function _winHistoryKey() { return _winCacheKey(); }
 function _winRemember() {
     var key = _winHistoryKey();
-    if (_winUndoKey && _winUndoKey !== key) { _winUndo = []; _winRedo = []; }
+    if (_winUndoKey && _winUndoKey !== key) {
+        _winClearHistory();
+        _winUndoAt = 0;   // 新房/新幕的第一笔必须立即可撤销，不能被上一房间的节流时间吞掉
+    }
     _winUndoKey = key;
     var now = Date.now();
     if (now - _winUndoAt < 400) return;
@@ -6561,6 +6603,7 @@ function _winRemember() {
     _winRedo = [];
 }
 function _winRestoreHistory(json) {
+    if (!json || _winUndoKey !== _winHistoryKey()) { _winClearHistory(); return; }
     var data = JSON.parse(json), wins = Array.isArray(data) ? data : data.wins;
     var selectedId = Array.isArray(data) ? null : data.sel;
     _setWinCache(wins);
@@ -6575,11 +6618,13 @@ function _winRestoreHistory(json) {
     autoSyncWinConfig();
 }
 function undoWin() {
+    if (_winUndoKey !== _winHistoryKey()) { _winClearHistory(); return; }
     if (!_winUndo.length) return;
     _winRedo.push(JSON.stringify({ wins: s._winCache || [], sel: s._selWin && s._selWin.id }));
     _winRestoreHistory(_winUndo.pop());
 }
 function redoWin() {
+    if (_winUndoKey !== _winHistoryKey()) { _winClearHistory(); return; }
     if (!_winRedo.length) return;
     _winUndo.push(JSON.stringify({ wins: s._winCache || [], sel: s._selWin && s._selWin.id }));
     _winRestoreHistory(_winRedo.pop());
@@ -7239,6 +7284,7 @@ function updateRoomDebugToggle() {
 // 切换房间调试模式
 async function toggleRoomDebug() {
     if (!s.rf) return;
+    var rid = s.rf;   // 整个异步链只归属点击时的房间，await 后绝不重读实时 s.rf
     var cb = document.getElementById('roomDebugToggle');
     var newVal = cb.checked;
     _paintDebugToggle(newVal);   // 乐观显示，落库失败再按真值拨回去
@@ -7248,31 +7294,33 @@ async function toggleRoomDebug() {
     var cfg;
     try {
         await flushAutoSync();
-        var res = await fetch('/api/rooms/' + encodeURIComponent(s.rf));
+        if (s.rf !== rid) return;   // 等待期间已切房：A 房的后续请求与 DOM 都不再继续
+        var res = await fetch('/api/rooms/' + encodeURIComponent(rid));
         var roomObj = await res.json().catch(function() { return {}; });
         if (!res.ok) throw new Error(roomObj.error || ('HTTP ' + res.status));
         cfg = _loadRoomCfg(roomObj);
         cfg.debug = newVal;
-        await apiCall('/api/rooms/' + encodeURIComponent(s.rf), {
+        var saved = await apiCall('/api/rooms/' + encodeURIComponent(rid), {
             method: 'PUT',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({config: JSON.stringify(cfg)})
         });
+        _applyRoomRev(rid, saved && saved.config_rev);
     } catch (e) {
-        // 保存失败必须把开关拨回去：这个开关决定设备端上不上屏运维信息，
-        // 显示"已开"而云端是"关"，现场就会一直以为日志在传（以前只 console.error）
+        // 只回拨原房间的开关；不能把 B 房当前的显示态改成 A 房的真值。
+        if (s.rf !== rid) return;
         _paintDebugToggle(_roomDebugOn());
         alert('调试开关保存失败: ' + e.message);
         return;
     }
-    // 显示态认 s.rooms 里的云端真值，成功后把新 config 抄回去，省一次 lr() 全量刷新
-    var idx = s.rooms.findIndex(function(x) { return x.id === s.rf; });
+    // 按房间回填缓存；只有仍停留在该房间时才更新它的 DOM。
+    var idx = s.rooms.findIndex(function(x) { return x.id === rid; });
     if (idx > -1) {
         var newRoom = JSON.parse(JSON.stringify(s.rooms[idx]));
         newRoom.config = JSON.stringify(cfg);
         s.rooms[idx] = newRoom;
     }
-    _paintDebugToggle(newVal);
+    if (s.rf === rid) _paintDebugToggle(newVal);
 }
 
 // 操作日志
@@ -7346,6 +7394,7 @@ async function rmRoomMat(e, mid) {
 // 滚条就跳回顶部，连看两只片子得重新找位置。
 var _pvDevExtRe = /\.(mp4|mkv|avi|mov|webm)$/i;   // 设备端播放链认的扩展名（APK playFolderInWindow / 云端 PREVIEW_VIDEO_RE 同一份表）
 var _pvCallId = 0;   // 连点两只时，先发出的请求可能后回来；只让最后一次单击的结果上屏
+var _pvStopId = 0;   // 停止试播代次：新试播/新停止发起后，旧停止响应不得清理新状态
 
 /** 这只素材能不能在大屏上试播（图片素材压根不在设备播放链上，服务端也会拒） */
 function _pvOnDevice(name) { return _pvDevExtRe.test(String(name || '')); }
@@ -7395,9 +7444,10 @@ async function pvMat(mid) {
     var scene = s._curScene || 'A';
     var folder = s.f || '01';
     var callId = ++_pvCallId;
+    ++_pvStopId;   // 使此前仍在飞的停止请求失效
     var p = { roomId: s.rf, scene: scene, folder: folder, material_id: mid };
     try {
-        var d = await apiPost('/api/rooms/' + encodeURIComponent(s.rf) + '/preview',
+        var d = await apiPost('/api/rooms/' + encodeURIComponent(p.roomId) + '/preview',
             { scene: scene, folder: folder, material_id: mid });
         p.filename = d.filename || _roomMatName(mid);
         p.win_name = (d.target && d.target.winName) || '';
@@ -7414,20 +7464,27 @@ async function pvMat(mid) {
 async function stopPv() {
     var p = _pvHere();
     if (!p) return;
-    var url = '/api/rooms/' + encodeURIComponent(s.rf) + '/preview/stop';
+    var rid = p.roomId, stopId = ++_pvStopId;
+    var url = '/api/rooms/' + encodeURIComponent(rid) + '/preview/stop';
+    var matches = function () {
+        return stopId === _pvStopId && s._preview === p && s.rf === rid;
+    };
     try {
         await apiPost(url, { scene: p.scene, folder: p.folder });
     } catch (err) {
+        if (!matches()) return;   // 已切房或已有新试播：旧请求不再发兜底、不再改状态
         // 最常见的是 409"这一格已解析不到窗口"（配置刚改过）—— 那就直接用兜底键全停；
         // 第二条也失败才把错报出来（取第二次的消息，那才是真正拦住请求的原因）
         try { await apiPost(url, {}); }
         catch (err2) {
-            s._preview = { roomId: s.rf, err: err2.message };
+            if (!matches()) return;
+            s._preview = { roomId: rid, err: err2.message };
             refreshPvBar();
             refreshPvCards();
             return;
         }
     }
+    if (!matches()) return;   // A 房停止的迟到回包不能清掉 B 房（或 A 房新一轮）的试播状态
     s._preview = null;
     refreshPvBar();
     refreshPvCards();
@@ -7992,8 +8049,16 @@ async function sendDeviceCommand(id, action, label, online) {
  */
 var _auxTimer = null;
 function auxPollStop() { if (_auxTimer) { clearTimeout(_auxTimer); _auxTimer = null; } }
-async function deviceSecondaryDisplay(id, online, on) {
+function _beginDeviceModalOp() {
     auxPollStop();
+    shotPollStop();
+    return { op: ++_deviceModalOp, token: ++_modalSeq };
+}
+function _deviceModalCurrent(handle) {
+    return !!handle && handle.op === _deviceModalOp && handle.token === _modalSeq;
+}
+async function deviceSecondaryDisplay(id, online, on) {
+    var handle = _beginDeviceModalOp();
     if (!online) {
         openModal('<div style="padding:30px;text-align:center;color:#ffb74d">设备离线，副屏开关收发不到（不补发），先让现场把机器开机联网</div>');
         autoCloseModal(2600);
@@ -8003,16 +8068,17 @@ async function deviceSecondaryDisplay(id, online, on) {
     try {
         await apiPost('/api/devices/' + encodeURIComponent(id) + '/command', { command: { action: 'secondary_display', on: on } });
     } catch (e) {
-        alert(label + ' 下发失败: ' + e.message);
+        if (_deviceModalCurrent(handle)) alert(label + ' 下发失败: ' + e.message);
         return;
     }
-    openModal('<div style="padding:30px;text-align:center;color:#aaa">⏳ ' + label + '命令已下发，等设备回报…<br>'
-        + '<span style="font-size:var(--fs-micro)">设备需 root；开约 4 秒、关由看护 5 秒一轮收回，状态以设备心跳为准</span></div>');
+    if (!_deviceModalCurrent(handle)) return;
+    if (!openModal('<div style="padding:30px;text-align:center;color:#aaa">⏳ ' + label + '命令已下发，等设备回报…<br>'
+        + '<span style="font-size:var(--fs-micro)">设备需 root；开约 4 秒、关由看护 5 秒一轮收回，状态以设备心跳为准</span></div>', handle.token)) return;
     var deadline = Date.now() + 20000;
     var tick = async function () {
         _auxTimer = null;
         var box = document.getElementById('m');
-        if (!box || !box.classList.contains('show')) return;   // 弹层被关掉，别再问了
+        if (!_deviceModalCurrent(handle) || !box || !box.classList.contains('show')) return;
         if (Date.now() > deadline) {
             setMc('<div style="padding:30px;text-align:center;color:#ffb74d">20 秒内没等到状态变化<br>'
                 + '<span style="font-size:var(--fs-micro)">常见原因：APK 未升级、本机没有 1080/eDP 显示链、或没有 root —— 设备日志里有一行 DISPLAY</span></div>');
@@ -8020,6 +8086,7 @@ async function deviceSecondaryDisplay(id, online, on) {
         }
         try {
             var list = await apiGet('/api/devices');
+            if (!_deviceModalCurrent(handle)) return;   // 迟到响应既不改状态，也不重画/重排定时器
             s.ds = asList(list);
             var d = (s.ds || []).find(function (x) { return x.id === id; });
             if (d && d.secondary_display === on) {
@@ -8029,7 +8096,7 @@ async function deviceSecondaryDisplay(id, online, on) {
                 return;
             }
         } catch (e) { /* 单次轮询失败下一轮再试 */ }
-        _auxTimer = setTimeout(tick, 1000);
+        if (_deviceModalCurrent(handle)) _auxTimer = setTimeout(tick, 1000);
     };
     _auxTimer = setTimeout(tick, 1000);
 }
@@ -8064,7 +8131,7 @@ async function rebootDevice(id, online) {
 var _shotTimer = null;
 function shotPollStop() { if (_shotTimer) { clearTimeout(_shotTimer); _shotTimer = null; } }
 async function deviceScreenshot(id, online) {
-    shotPollStop();
+    var handle = _beginDeviceModalOp();
     if (!online) {
         openModal('<div style="padding:30px;text-align:center;color:#ffb74d">设备离线，截图命令收发不到（不补发），先让现场把机器开机联网</div>');
         autoCloseModal(2600);
@@ -8074,22 +8141,25 @@ async function deviceScreenshot(id, online) {
     var prevTs = 0;
     try {
         var old = await apiGet(url + '/screenshot');
+        if (!_deviceModalCurrent(handle)) return;
         if (old && old.available) prevTs = old.ts || 0;
     } catch (e) { /* 拿不到旧图只影响"是否算新"这一条判断，继续发命令 */ }
+    if (!_deviceModalCurrent(handle)) return;
     try {
         await apiPost(url + '/command', { command: { action: 'screenshot' } });
     } catch (e) {
-        alert('截图命令下发失败: ' + e.message);
+        if (_deviceModalCurrent(handle)) alert('截图命令下发失败: ' + e.message);
         return;
     }
+    if (!_deviceModalCurrent(handle)) return;
     var waitHtml = '<div style="padding:34px;text-align:center;color:#aaa">⏳ 正在抓取设备画面…<br>'
         + '<span style="font-size:var(--fs-micro)">设备收到命令后截屏、压缩再传上来，一般几秒；超过 25 秒没到就是没传，去设备日志页看原因</span></div>';
-    openModal(waitHtml);
+    if (!openModal(waitHtml, handle.token)) return;
     var deadline = Date.now() + 25000;
     var tick = async function () {
         _shotTimer = null;
         var box = document.getElementById('m');
-        if (!box || !box.classList.contains('show')) return;   // 弹层已被关掉，别再问了
+        if (!_deviceModalCurrent(handle) || !box || !box.classList.contains('show')) return;
         if (Date.now() > deadline) {
             setMc('<div style="padding:34px;text-align:center;color:#ffb74d">25 秒内没等到图<br>'
                 + '<span style="font-size:var(--fs-micro)">设备没 root、进程被杀收不到命令、或抓屏/上传失败 —— 都在设备日志页里留了话</span></div>');
@@ -8097,6 +8167,7 @@ async function deviceScreenshot(id, online) {
         }
         try {
             var m = await apiGet(url + '/screenshot');
+            if (!_deviceModalCurrent(handle)) return;   // 迟到截图不能接管后来打开的弹层
             if (m && m.available && (m.ts || 0) > prevTs) {
                 // ?t= 让浏览器把它当新地址（服务端本来就 no-store，这一下是防中间任何一层缓存）
                 setMc('<div style="padding:10px">'
@@ -8108,7 +8179,7 @@ async function deviceScreenshot(id, online) {
                 return;
             }
         } catch (e) { /* 单次轮询失败下一轮再试 */ }
-        _shotTimer = setTimeout(tick, 1000);
+        if (_deviceModalCurrent(handle)) _shotTimer = setTimeout(tick, 1000);
     };
     _shotTimer = setTimeout(tick, 1200);
 }
