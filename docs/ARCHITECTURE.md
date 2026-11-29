@@ -1,6 +1,6 @@
 ---
 status: active
-last_verified: 2026-11-28
+last_verified: 2026-11-29
 source_of_truth: xvj-cloud/server.js
 ---
 
@@ -8,7 +8,7 @@ source_of_truth: xvj-cloud/server.js
 
 > 状态：活跃。
 >
-> 最后更新：2026-11-28
+> 最后更新：2026-11-29
 >
 > **本文是导览，不是契约。** 代码行数随功能快速变化，本文不再维护易过时的行数快照。三端源码头部注释才是权威口径：
 > `server.js` L1–154（表结构 / MQTT 主题 / 场景与 WinConfig 字段 / 同步触发口径）、
@@ -148,13 +148,12 @@ DMX512 走另一套通道语义：通道 1 按值切格，通道 2~7 为电平�
 - ⚠️ 改基准是**重排**不是**倒带**：已存在的窗口坐标不会被换算，原来 1920×1080 铺满整屏的窗，
   换成 2400×1080 的尺后只占画布左边一截，要手动拉大或删了重画。旧版 APK 不认这个字段（仍按 1920×1080
   理解坐标），给没升级的设备设基准反而更宽出截——前端在按钮上写明了。
-- **画布可见区**（前端 `_canvasView()`）：输出基准宽高比 ≥ 2.4（双屏合一，如 7680×2160）**且**本房已授权设备
-  心跳 `secondary_display` 全部为 `false` 时，画布只画主屏（右半 `w/2×h`），窗口框按两倍铺满容器；
-  任一台为 true / null（老 APK 或无 eDP 链）/ 房间无设备时仍画整屏，单屏房间不受影响。缩放、吸附、
-  拖拽/缩放/方向键与新建窗口一律按可见区换算并收在可见区内；副屏关时信息条显示「W×H · 主屏」。
-- **设备端同一口径**（APK `canvasView()`/`windowGeom()`，2026-11-24）：基准比 ≥ 2.4、本机 eDP 链关着
-  （`false`，默认或管理台关了副屏）、且屏本身不是宽屏时，窗口几何先减右半原点再按屏/半宽换算 ——
-  台架 8K 口一块 3840×2160 正好 1:1，左半窗保持在屏外；副屏开着 / 无 eDP 链（null）/ 原生宽屏（如 7680×2160）时照旧整幅。
+- **画布可见区**（前端 `_canvasView()`）：组合画布默认是左起 16:9 主区 + 右侧副屏取景带，
+  副屏关闭时只画左起 16:9 主区，窗口框按主区宽度铺满容器；只有历史 7680×2160 切片档在副屏关时取右半。
+  副屏开启 / 无设备时仍画完整组合画布；缩放、吸附、拖拽、方向键与新建窗口都按可见区换算并收在可见区内。
+- **设备端同一口径**（APK `canvasView()`/`windowGeom()`）：单屏取全基准；组合画布主屏取左起 16:9 区；
+  只有历史 7680 切片档取右半。当前台架为独立异显：主屏 3840×2160，副屏由 `Presentation` 独立输出 1920×1080，
+  房间组合画布仍为 5760×2160；副屏取景带为 x=3840..5760、y=540..1620。
   自检 `window-map-selftest.js`（Kotlin 纯函数逐行移植，台架/原生宽屏/副屏开与未知/单屏基准样本）。
 
 ---
@@ -251,7 +250,7 @@ var s = {
       ↓ autoSyncWinConfig()  500ms 防抖，拖动过程中零请求
 saveWindows(silent=true)
       ↓ PUT /api/rooms/:id/windows  body 带 live:true
-服务端：无条件落库 → notifyRoomConfigChanged → publish update_windows
+服务端：按 `baseRev` 做乐观锁，冲突返回 409；通过后落库 → notifyRoomConfigChanged → publish update_windows
       ↓
 设备 applyLiveWindowUpdate()：原地改视图，不释放播放器、视频不从头播
 ```
@@ -320,7 +319,8 @@ const { v4: uuidv4 } = require('uuid');
 ① 浏览器带来的会话 cookie `xvj_session`（`POST /api/session` 用管理口令换，12 小时有效，HttpOnly + SameSite=Lax，
 无状态 HMAC 签名，换口令即整体失效）；② `x-api-key`（header 或 `query.apiKey`，值取 `config.apiKey`）——
 留给自测脚本与机器客户端。两条凭据都只从 `/etc/xvj/web.env` 读，仓库与页面里都不再有明文。
-GET / OPTIONS / HEAD 开放（设备端只做 GET）。前端由【F-00】负责带 cookie 与"401 就弹口令框后重放"。
+GET / OPTIONS / HEAD 默认开放（设备清单等公开只读接口供设备使用）；设备、日志、截图、PAD 状态等敏感 GET
+在各自路由单独挂 `requireAuth`。前端由【F-00】负责带 cookie 与"401 就弹口令框后重放"。
 
 | 分组 | 路由 |
 |---|---|
@@ -437,21 +437,18 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 |---|---|
 | 语言 / JVM | Kotlin，`jvmTarget 17` |
 | SDK | `compileSdk 34` / `targetSdk 34` / `minSdk 24` |
-| 当前版本 | `versionCode 170` / `versionName "170"`（**运行时读 `packageInfo`，绝不硬编码**） |
+| 当前版本 | `versionCode = GITHUB_RUN_NUMBER` / `versionName = <run>`；本地构建落 1；运行时读 `packageInfo`，绝不硬编码 |
 | 播放器 | `androidx.media3:media3-exoplayer/ui/common` **1.2.1** |
 | MQTT | Eclipse Paho，`clientId == deviceId`，凭据由 `BuildConfig.MQTT_DEVICE_PASSWORD` 注入（CI Secret，缺省空串=匿名） |
-| 签名 | 固定 debug keystore（CI 从 Secret 恢复到 `~/.android/debug.keystore`）。**keystore 绝不进公开仓库** |
+| 签名 | 固定 debug keystore（CI 从 Secret 恢复到 `~/.android/debug.keystore`）；缺少 Secret 时直接失败，禁止随机签名 |
 
 ⚠️ media3 **1.2.1** 没有 `VideoSize.frameRate`（1.3+ 才有）。本机无 Kotlin 编译器，
 括号平衡检查挡不住这类 API 版本问题 ⇒ 改完 `.kt` 的首次 CI 构建要当"真编译"看待。
 结构性体检脚本：`node 工作区/apk_artifacts/kt-balance.js <各 .kt 路径>`（跳过注释与字符串数花括号/圆括号，只挡"编辑时少了一瓣括号"）。
 
-其余 `.kt` 文件（`BootReceiver` / `SettingsActivity` / `FolderManagerActivity` / `hdmi/*` / `serial/Hdmi*` /
-`serial/Serial*`）都只有一行 `// disabled`，是历史遗留占位；`android_serialport_api/SerialPort.kt`（180 行）
-全文无人引用（墙板链路改用 `Os.open` + `stty`，不走 JNI）。
-**真正活着的只有 `MainActivity.kt`、`ShareCanvasView.kt`（同格共享解码的 GL 画布，见 §5.7）与 `serial/` 三件
-（`WallPanelLink.kt` + `WallPanelParser.kt` + `WallPanelFrames.kt`）。**
-⚠️ 但 Manifest 仍声明着那三个不存在的类，见 §七。
+其余 Kotlin 文件包含 HDMI 采集/渲染、485/DMX 串口、保活、窗口活动与共享 GL 画布等实际模块。
+当前核心为 `MainActivity.kt`、`FxController.kt`、`ShareCanvasView.kt`、`KeepAliveService.kt`、`HdmiCapture.kt` 及 `serial/`；
+历史 `hdmi/*` 与 `android_serialport_api` 路径仍在工程内，判断活跃性以引用关系和编译结果为准。
 
 ### 5.2 模块索引（与代码里的 `【A-XX】` 标签对应）
 
@@ -494,6 +491,13 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 | `reopen_desktop` | 唤回画面：设备侧用 root `am start` 把自己顶回前台，回到前台那次按 `scenes_json` 缓存重建；无 root 就只放开闸门，等现场按 HOME 键或点桌面图标。已非授权态则改播欢迎视频 |
 | `screenshot` | 实时截图：服务端补 `upload_url` + 一次性 `token`，设备 root `screencap` 出 PNG、压到 ≤1280 宽 JPEG 后 POST 回来；只读一帧画面，不动播放与配置（APK【A-16】/ 云端【S-15】） |
 | `secondary_display` | 副屏（1080/eDP）运行时开关：载荷 `{action:'secondary_display', on:true|false}`（服务端强制布尔）。设备 root 写 `/data/xvj-edp.on` 标记 + `/sys/class/drm/card0-eDP-1/status` + `uevent change`；之后由看护 `xvj-edp-guard.sh` 每 5 秒按标记保持（HWC 会热插拔重探改回 off）。无 root 只记一行拒绝。实际状态随心跳 `secondary_display` 回传，管理台设备卡按它渲染（APK【A-18】） |
+| `apply_material` | 目标屏在播格子的窗口换单只素材，不改 config/rev |
+| `gift_play` | 主副屏各叠一层礼物 luma-key，播完或 12s 自动收层 |
+| `fx` | `FxController.apply(..., REMOTE)`，与 DMX 共用状态机；DMX 正持有同一特效时回 `BUSY` |
+| `fx_clear` | `FxController.clearRemote()`；只释放远端特效，DMX 已落地且仍持有的通道保留 |
+| `pause_all` | 所有窗口播放器 `playWhenReady = false`；无播放器回 `OFFLINE` |
+| `resume_all` | 撤远端黑幕并恢复播放器；黑幕被 DMX 持有时回 `BUSY` |
+| `stop_all` | 远端黑场 alpha = 1（播放继续）；被 DMX 持有时回 `BUSY` |
 
 **【A-15】收口（2026-11-16，#324 台架真机全验）**：退出 → 桌面交接 → HOME 键回来 → 云端唤回四条路验通，`exit_desktop` 后前台是 `com.android.launcher3`、`reopen_desktop` 后按缓存重建并首帧就绪。两处配套约束记在这里，改 APK 别绕过：
 ① 清单必须有 `<queries><intent>MAIN + HOME</intent></queries>`，否则 targetSdk 34 的包可见性会把 HOME 查询过滤成只剩自己，明明装着 launcher3 也判成"没有桌面"而退化成黑屏（#322 真机事故）。
@@ -510,8 +514,8 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 **【A-18】副屏（1080/eDP）开关（2026-11-24 恢复）**：显示改造成单口 3840 全幅后，1080 口默认关，但**用户/管理台可以显式开启**，链路由启动看护 `xvj-edp-guard.sh`（vendor overlay，见记忆 `xvj-bench-cx3588-board` / `xvj-mass-production-display`）按标记文件保持。
 - 标记契约：`/data/xvj-edp.on` 存在 = 要保持 `connected`，不存在 = 要保持 `disconnected`；看护每 5 秒比对 sysfs status，被 HWC 热插拔重探改回就再写一次。开机 rc 不再无条件写 off，交给看护首轮按标记落（开着副屏的机器重启不掉一下）。
 - 设备侧（APK `applySecondaryDisplay()`）：先落/删标记，再写 `/sys/class/drm/card0-eDP-1/status` + `uevent change`（顺序反了会在两步之间被看护按旧标记拉回）；成功后补一跳心跳让管理台立即看到。20 秒内状态没变，前端提示去看设备日志的 `MQTT/DISPLAY` 一行（常见原因：无 root、没有 eDP 链）。
-- 映射联动：副屏开 → 主屏退回整幅显示（7680 画布压到 3840，横向压扁）；副屏关 → 主屏只取右半 1:1。编辑器 `_canvasView()` 与设备 `canvasView()` 同一判据（心跳 `secondary_display`，§2.4）。
-- 内容现状：第二块屏（displayId=4，1920×1080）**没有 APK 的 Presentation 内容**，开着出来的是系统桌面/扩展屏。要点歌屏之类的内容，需要另做第二屏渲染，不要指望开开关就有画面。
+- 映射与内容：副屏通过 `Presentation` 独立渲染 1920×1080 内容；5760×2160 组合画布中的副屏取景带为
+  x=3840..5760、y=540..1620。主屏关闭副屏时仍保持 3840×2160 满幅，不再按切片方式压扁。
 
 **【A-17】画面保活（2026-11-16，台架记）**：现场症状是"进程一死，MQTT 跟着死，远程连 `reopen_desktop` 都发不进来，只能人到箱子前点图标"。
 - 进程结构：`KeepAliveService` 跑在独立 `:keepalive` 进程（同进程的 Service 跟 MainActivity 一起死，等于没做），`START_STICKY` 前台服务；targetSdk 34 必须带 `FOREGROUND_SERVICE_SPECIAL_USE` 权限 + manifest `foregroundServiceType="specialUse"` + 子类型 property，后台重启可能抛 `ForegroundServiceStartNotAllowedException`，调用处 try/catch 退化。
@@ -782,15 +786,15 @@ doRoomMaterialSync：拆成「计划 + 执行」两段
 `checkForUpdate` 按「远端 > 本机」判定 → 下载 → **md5 校验** → **签名校验**
 （`EXPECTED_CERT_FINGERPRINT` = 整张 X.509 证书 DER 的 SHA-256，小写无冒号，**不是 SPKI**）→ `installApk`。
 
-`installApk` = 权限闸门（`canRequestPackageInstalls`，无权限跳设置页并暂存，`onResume` 续装）+ 系统安装器。
-**静默安装未做**：等上 RK3588 盒子再按环境选 root `pm install` 或 device-owner `PackageInstaller`，届时只换这一个实现。
+`installApk` = 权限闸门 + 安装实现：有 root 时在同一 root shell 内执行 `pm install -r`、
+重设本包 HOME 类目并以 HOME 类目自启；安装与自启退出码分别判定，安装失败不自启，自启失败不回退重装。
+无 root 时走系统安装器，缺"安装未知应用"权限时由 `onResume` 续装；系统安装器只能确认已交给用户确认，不能确认最终安装结果。
 
 下载 URL 走 **nginx :80** 直出 `/apk/`，node 本身不伺服 APK。
 `filepath` 统一存 `/apk/xxx.apk`（带前导斜杠），下发 URL = `APK_DOWNLOAD_BASE + filepath`。
 
-⚠️ 装机按"清了数据"处理：prefs 全空 → 身份播种成指纹 → **每次 OTA 设备身份漂一次**（云端已用 `resolveDeviceId` 收口），
-且 ETag/LM/md5 缓存全丢 → 首轮同步可能整目录重下（size 兜底就是为此加的）。
-覆盖安装后进程被杀、**应用不会自启**，需手动打开一次才会重连并回报新版本。
+root 静默安装覆盖后会在同一 shell 内以 HOME 类目重新拉起本应用；无 root 路径需用户完成安装并手动打开一次。
+覆盖安装保留 prefs，但设备身份仍须按 `resolveDeviceId` 核对；首轮同步的 ETag/LM/MD5 缓存若缺失，由 size 与摘要校验兜底。
 
 ---
 
