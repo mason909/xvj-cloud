@@ -288,12 +288,16 @@ function logAction(action, target, details, cb) {
   } catch (e) { done(e); }
 }
 
-function ensureDbIndex(table, index, columns, unique) {
+function ensureDbIndex(table, index, columns, unique, allowDuplicateData) {
   return new Promise((resolve, reject) => {
     db.query("SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?", [table, index], (err, rows) => {
       if (err) return reject(err);
       if (rows && rows[0] && Number(rows[0].n) > 0) return resolve();
       db.query('ALTER TABLE `' + table + '` ADD ' + (unique ? 'UNIQUE ' : '') + 'INDEX `' + index + '` (' + columns + ')', indexErr => {
+        if (indexErr && indexErr.code === 'ER_DUP_ENTRY' && allowDuplicateData) {
+          console.warn('⚠️ ' + table + '.' + index + ' 因存量重复数据未添加，写入侧仍按原约束串行处理');
+          return resolve();
+        }
         if (indexErr && indexErr.code !== 'ER_DUP_KEYNAME') return reject(indexErr);
         resolve();
       });
@@ -3166,7 +3170,7 @@ app.delete('/api/rooms/:roomId/materials/:materialId', (req, res) => {
       if (err) return res.status(500).json({ error: err.message });
       const filename = (rows && rows[0]?.filename) || (rows && rows[0]?.name) || null;
 
-      // 2. 从 A/B 两幕的 folder_mappings 中移除该素材 ID（与添加时写双幕对称）
+      // 2. 从指定幕的 folder_mappings 中移除该素材 ID；另一幕保持不动
       db.query('SELECT config FROM rooms WHERE id = ?', [roomId], (err2, roomRows) => {
         if (err2 || !roomRows || roomRows.length === 0) {
           return res.status(404).json({ error: '房间不存在' });
@@ -3180,15 +3184,19 @@ app.delete('/api/rooms/:roomId/materials/:materialId', (req, res) => {
         // 那份也悄悄删了，而且设备还会收到 delete_material 把 B 幕正在用的文件从磁盘删掉。
         // 另一幕若因此变成孤儿，由随后的清单对账按"该目录应有的素材"清掉，不需要在这里越权代删。
         let removed = false;
+        const removedFolders = new Set();
         if (config.scenes) {
           [curScene].forEach(scene => {
             const sc = config.scenes[scene];
             if (sc && sc.folder_mappings && typeof sc.folder_mappings === 'object') {
               Object.keys(sc.folder_mappings).forEach(fid => {
-                // 值可能已是脏形状（非数组）：arr.filter 抛在 MySQL 回调里 = 这次请求挂死不返回
                 const arr = normalizeMaterialIds(sc.folder_mappings[fid]);
                 const kept = arr.filter(id => id !== materialId);
-                if (kept.length !== arr.length) removed = true;
+                if (kept.length !== arr.length) {
+                    removed = true;
+                    const actualFolder = prefixedFolderKey(scene, fid);
+                    if (isSafeFolderName(actualFolder)) removedFolders.add(actualFolder);
+                }
                 sc.folder_mappings[fid] = kept;
               });
             }
@@ -3220,13 +3228,14 @@ app.delete('/api/rooms/:roomId/materials/:materialId', (req, res) => {
                 if (err4) return res.status(500).json({ error: err4.message });
                 const list = devices || [];
 
-                // 3a. delete_material：让 APK 立即删本地文件（尽力发，不依赖清单对账）。
-                // folder 带场景前缀（"A01"），APK deleteMaterialFile 按前缀解析物理目录 scenea/01
-                list.forEach(d => publishToDeviceCommand(d, {
-                  action: 'delete_material',
-                  material_id: materialId,
-                  folder: curScene + folder,
-                  filename: filename
+                // 只删实际命中过的目录；未映射时不能拿当前选中格去删设备上的同名文件。
+                if (removed && filename) list.forEach(d => removedFolders.forEach(actualFolder => {
+                  publishToDeviceCommand(d, {
+                    action: 'delete_material',
+                    material_id: materialId,
+                    folder: actualFolder,
+                    filename: filename
+                  });
                 }));
 
                 // 3b. 清单对账走收敛点：真的从本房间映射里删掉了才发 sync；
@@ -3239,7 +3248,7 @@ app.delete('/api/rooms/:roomId/materials/:materialId', (req, res) => {
                   });
                   res.json({
                     success: true,
-                    sent: list.length,
+                    sent: removed && filename ? list.length * removedFolders.size : 0,
                     synced,
                     removed_scene: curScene,
                     was_removed: removed
@@ -3456,6 +3465,35 @@ function findMaterialUsageInRooms(ids, done) {
 // ==================== 预设素材 API ====================
 // 前端模型：预设"文件夹"即 01-30 数字编号（folder_id），与素材库文件夹编号对齐
 
+let _presetWriteTail = Promise.resolve();
+function acquirePresetWriteLock(cb) {
+  const prev = _presetWriteTail;
+  let release;
+  const tail = new Promise(resolve => { release = resolve; });
+  _presetWriteTail = tail;
+  prev.then(() => {
+    let released = false;
+    const done = () => {
+      if (released) return;
+      released = true;
+      release();
+      if (_presetWriteTail === tail) _presetWriteTail = Promise.resolve();
+    };
+    try { cb(done); } catch (e) { done(); console.error('预设素材操作失败:', e.message); }
+  });
+}
+
+function guardPresetWrite(res, work) {
+  acquirePresetWriteLock(release => {
+    const json = res.json.bind(res);
+    res.json = function(body) {
+      release();
+      return json(body);
+    };
+    work();
+  });
+}
+
 // 【S-03】 获取预设素材列表
 app.get('/api/preset/materials', (req, res) => {
   db.query(`SELECT p.*, (
@@ -3468,68 +3506,62 @@ app.get('/api/preset/materials', (req, res) => {
 
 // 【S-03f】 添加预设素材（复制素材库条目的引用，共享同一物理文件）
 app.post('/api/preset/materials', (req, res) => {
-  const { folder_id, filename, url, type, thumbnail, md5 } = req.body;
+  const { folder_id, url } = req.body;
   if (!folder_id || !url) return res.status(400).json({ error: 'need folder_id and url' });
-  // folder_id 会被拼进房间映射键、也会随同步下发给设备当目录线索。以前它和素材库目录名共用
-  // 一把 isSafeFolderName 自由文本闸，于是 '98'、'abc' 这类值也能进库 —— 而预设页的目录签是
-  // 写死的 01-30，这种记录在界面上永远渲染不出来，成了看不见也删不掉的暗格。
-  // 所以这里比素材库更严（那边目录名真是用户起的），只收 01-30。
-  // 存量安全：线上 preset_materials.folder_id 全是 '01'（2026-09-20 核过），收紧不打到已有数据。
   const fid = String(folder_id);
   if (!PRESET_FOLDER_RE.test(fid)) return res.status(400).json({ error: 'folder_id 只能是 01-30' });
-  // 这条 url 会被前端当播放地址、也会被删素材时当磁盘路径用，只允许指向 uploads 根内
   if (!resolveUploadPath(url)) return res.status(400).json({ error: 'invalid url' });
-  if (thumbnail && !resolveUploadPath(thumbnail)) return res.status(400).json({ error: 'invalid thumbnail' });
-  // 批量"复制到预设"是前端 for...of 串行发的，纯 Date.now() 在同一毫秒里会撞 PRIMARY KEY，
-  // 撞了只是"这一条没进去"，用户完全看不出来 —— 补 4 位随机后缀（历史 id 仍是 pm_ 前缀，不解析格式）
-  const id = 'pm_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex');
-  const safeName = presetFilename(filename, url);
-  // type 只有 video/image 两种播放语义（设备端按它选解码器/ImageView）。调用方没给合法值时按扩展名判，
-  // 表就是 VIDEO_EXT —— 以前这里另写了一份、只列 mp4/avi，一只 .webm 不带 type 进来就被记成 image，
-  // 而房间卡片与试播闸门按另一份表判，同一条素材在三处两种身份。（原注释写的是"别的值一律按 video 收"，
-  // 与代码不符，一并改齐。）
-  const fileType = (type === 'video' || type === 'image') ? type : (hasVideoExt(safeName) ? 'video' : 'image');
-  // 指纹按列宽收口（VARCHAR(32)）：来路是前端从素材库行带的 md5，STRICT_TRANS_TABLES 下超宽是整条写失败
-  const incomingMd5 = clampStr(md5, 32) || null;
-  // 同文件夹 + 同文件 = 同一条预设（幂等）。前端也判重，但它判的是自己那份 s.pm 快照：
-  // 两个标签页、或者列表没刷新时连点，服务端会真的插进两条 —— 两条 id 指向同一个物理文件，
-  // 映射进房间后设备清单里就是两个同名条目，白下一遍还互相打脸 md5 缓存。
-  db.query('SELECT id, folder_id, filename, url, type, thumbnail, md5 FROM preset_materials WHERE folder_id = ? AND url = ? LIMIT 1',
-    [fid, url], (errExist, existRows) => {
-      if (errExist) return res.status(500).json({ error: errExist.message });
-      if (existRows && existRows[0]) {
-        const ex = existRows[0];
-        // 库里这条没有指纹、而调用方手里有（素材库那行算出来的）→ 当场补一次。
-        // 不补的话这条预设会在房间清单里永远下发空串，设备没有可比对的凭据只能整只重下。
-        // 只补空、不改写：已有 md5 与来值不一致，意味着文件被就地换过或调用方拿着旧快照，
-        // 那种分歧该由上传侧的指纹负责，不是"复制到预设"这个动作有资格覆盖的。
-        if (!ex.md5 && incomingMd5) {
-          return db.query('UPDATE preset_materials SET md5 = ? WHERE id = ? AND (md5 IS NULL OR md5 = "")',
-            [incomingMd5, ex.id], (errM) => {
-              if (!errM) ex.md5 = incomingMd5;
-              logAction('exists', 'preset_material', ex);
-              res.json({ success: true, existed: true, ...ex });
-            });
-        }
-        logAction('exists', 'preset_material', ex);
-        return res.json({ success: true, existed: true, ...ex });
-      }
-      uniquePresetFilename(fid, safeName, (nameErr, storedName) => {
-        if (nameErr) return res.status(500).json({ error: nameErr.message });
-        db.query(
-          'INSERT INTO preset_materials (id, folder_id, filename, url, type, thumbnail, md5) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          [id, fid, storedName, url, fileType, thumbnail || null, incomingMd5],
-          (err) => {
-            if (err) return res.status(500).json({ error: err.message });
-            logAction('create', 'preset_material', { id, folder_id: fid, filename: storedName, url });
-            // success: true —— 全仓写接口统一回 {success:true}，前端 apiCall/apiPost 就按这个判。
-            // 以前这条只回裸行，前端只能自己写 fetch + 判 res.ok（复制预设那条就是），
-            // 等于给"约定"开了个例外，下一个调用方很容易以为成功即已新建。
-            res.json({ success: true, id, folder_id: fid, filename: storedName, url, type: fileType, thumbnail: thumbnail || null, md5: incomingMd5 });
+
+  guardPresetWrite(res, () => {
+    db.query('SELECT name, filename, url, type, thumbnail, md5 FROM materials WHERE url = ? ORDER BY created_at DESC LIMIT 1',
+      [url], (errSource, sourceRows) => {
+        if (errSource) return res.status(500).json({ error: errSource.message });
+        const source = sourceRows && sourceRows[0];
+        if (!source) return res.status(404).json({ error: '素材库中不存在该素材' });
+        if (source.thumbnail && !resolveUploadPath(source.thumbnail)) return res.status(400).json({ error: 'invalid thumbnail' });
+        const id = 'pm_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex');
+        const safeName = presetFilename(source.filename || source.name, url);
+        const fileType = (source.type === 'video' || source.type === 'image') ? source.type : (hasVideoExt(safeName) ? 'video' : 'image');
+        const incomingMd5 = clampStr(source.md5, 32) || null;
+        const respondExisting = ex => {
+          if (!ex.md5 && incomingMd5) {
+            return db.query('UPDATE preset_materials SET md5 = ? WHERE id = ? AND (md5 IS NULL OR md5 = "")',
+              [incomingMd5, ex.id], errM => {
+                if (!errM) ex.md5 = incomingMd5;
+                logAction('exists', 'preset_material', ex);
+                res.json({ success: true, existed: true, ...ex });
+              });
           }
-        );
+          logAction('exists', 'preset_material', ex);
+          res.json({ success: true, existed: true, ...ex });
+        };
+        db.query('SELECT id, folder_id, filename, url, type, thumbnail, md5 FROM preset_materials WHERE folder_id = ? AND url = ? LIMIT 1',
+          [fid, url], (errExist, existRows) => {
+            if (errExist) return res.status(500).json({ error: errExist.message });
+            if (existRows && existRows[0]) return respondExisting(existRows[0]);
+            uniquePresetFilename(fid, safeName, (nameErr, storedName) => {
+              if (nameErr) return res.status(500).json({ error: nameErr.message });
+              db.query(
+                'INSERT INTO preset_materials (id, folder_id, filename, url, type, thumbnail, md5) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                [id, fid, storedName, url, fileType, source.thumbnail || null, incomingMd5],
+                err => {
+                  if (err && err.code === 'ER_DUP_ENTRY') {
+                    return db.query('SELECT id, folder_id, filename, url, type, thumbnail, md5 FROM preset_materials WHERE folder_id = ? AND url = ? LIMIT 1',
+                      [fid, url], (dupErr, dupRows) => {
+                        if (dupErr) return res.status(500).json({ error: dupErr.message });
+                        if (dupRows && dupRows[0]) return respondExisting(dupRows[0]);
+                        return res.status(500).json({ error: err.message });
+                      });
+                  }
+                  if (err) return res.status(500).json({ error: err.message });
+                  logAction('create', 'preset_material', { id, folder_id: fid, filename: storedName, url });
+                  res.json({ success: true, id, folder_id: fid, filename: storedName, url, type: fileType, thumbnail: source.thumbnail || null, md5: incomingMd5 });
+                }
+              );
+            });
+          });
       });
-    });
+  });
 });
 
 function repairPresetFilenames(done) {
@@ -3603,19 +3635,25 @@ app.get('/api/preset/materials/:id/usage', (req, res) => {
 // 所以这条 DELETE 的影响面只有"哪些房间的哪个槽位被摘掉"，与文件、素材库行都无关。
 app.delete('/api/preset/materials/:id', (req, res) => {
   const mid = req.params.id;
-  db.query('SELECT * FROM preset_materials WHERE id = ?', [mid], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!rows || !rows[0]) return res.status(404).json({ error: '预设素材不存在' });
-    const preset = rows[0];
-    withTransaction(async conn => {
-      const affected = await removeMaterialIdsFromRooms(conn, mid);
-      await queryConnection(conn, 'DELETE FROM preset_materials WHERE id = ?', [mid]);
-      return affected;
-    }, (deleteErr, affected) => {
-      if (deleteErr) return res.status(500).json({ error: deleteErr.message });
-      logAction('delete', 'preset_material', preset);
-      affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-      res.json({ success: true, rooms_notified: affected.length });
+  guardPresetWrite(res, () => {
+    db.query('SELECT * FROM preset_materials WHERE id = ?', [mid], (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      if (!rows || !rows[0]) return res.status(404).json({ error: '预设素材不存在' });
+      const preset = rows[0];
+      withTransaction(async conn => {
+        const locked = await queryConnection(conn, 'SELECT id FROM preset_materials WHERE id = ? FOR UPDATE', [mid]);
+        if (!locked.length) return { error: '预设素材不存在', status: 404 };
+        const affected = await removeMaterialIdsFromRooms(conn, mid);
+        const deleted = await queryConnection(conn, 'DELETE FROM preset_materials WHERE id = ?', [mid]);
+        if (!deleted || deleted.affectedRows !== 1) throw new Error('预设素材删除失败');
+        return affected;
+      }, (deleteErr, affected) => {
+        if (deleteErr) return res.status(500).json({ error: deleteErr.message });
+        if (affected && affected.error) return res.status(affected.status).json({ error: affected.error });
+        logAction('delete', 'preset_material', preset);
+        affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+        res.json({ success: true, rooms_notified: affected.length });
+      });
     });
   });
 });
@@ -3657,49 +3695,51 @@ app.delete("/api/folders/:name", (req, res) => {
   acquireFolderLock(name, release => {
     res.once('finish', release);
     res.once('close', release);
-    db.query("SELECT id, url FROM materials WHERE folder=?", [name], (err, mats) => {
-      // 这里查不到就不往下删：下面紧跟 rmSync(recursive)，
-      // 按"查失败 = 没有素材"走下去会把目录删了、materials 行却留着（孤儿引用）
-      if (err) return res.status(500).json({ error: err.message });
-      const list = mats || [];
-      const ids = list.map(m => m.id);
-      const urls = list.map(m => m.url).filter(Boolean);
-      // 映射里两类 id 都可能出现：「映射预设」写 pm_* 预设 id，素材页的「推送到房间」直接把素材库 id
-      // 写进去（线上确有这种房间，见 room aaa），所以清理列表必须并上同 URL 的预设 id。
-      // 以前只传素材 id：凡经"素材推送到房间"建的映射一条都删不掉，这些房间也进不了 affected，
-      // 于是既不通知设备也不清配置，现场能继续播被删素材最多 3 分钟（等心跳对账兜回来）。
-      // 预设查失败同样停手，理由与上面materials 查询一致：少一份 id 就是一份悬空引用。
-      const killPresets = (presetIds) => {
-        const killIds = ids.concat(presetIds);
-        withTransaction(async conn => {
-          const affected = await removeMaterialIdsFromRooms(conn, killIds);
-          await queryConnection(conn, 'DELETE FROM materials WHERE folder=?', [name]);
-          if (urls.length) {
-            const ph = urls.map(() => '?').join(',');
-            await queryConnection(conn, `DELETE FROM preset_materials WHERE url IN (${ph})`, urls);
-          }
-          return affected;
-        }, (deleteErr, affected) => {
-          if (deleteErr) return res.status(500).json({ error: '删除文件夹失败: ' + deleteErr.message });
-          const warnings = [];
-          const dir = __dirname + "/public/uploads/" + name;
-          try {
-            if (require('fs').existsSync(dir)) require('fs').rmSync(dir, { recursive: true });
-          } catch (e) { warnings.push('物理目录清理失败: ' + name); }
-          affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-          logAction('delete', 'folder', { folder: name, materials: ids.length, presets: presetIds.length, rooms_notified: affected.length });
-          res.json({ success: true, removed_materials: ids.length, rooms_notified: affected.length, warnings });
+    guardPresetWrite(res, () => {
+      db.query("SELECT id, url FROM materials WHERE folder=?", [name], (err, mats) => {
+        // 这里查不到就不往下删：下面紧跟 rmSync(recursive)，
+        // 按"查失败 = 没有素材"走下去会把目录删了、materials 行却留着（孤儿引用）
+        if (err) return res.status(500).json({ error: err.message });
+        const list = mats || [];
+        const ids = list.map(m => m.id);
+        const urls = list.map(m => m.url).filter(Boolean);
+        // 映射里两类 id 都可能出现：「映射预设」写 pm_* 预设 id，素材页的「推送到房间」直接把素材库 id
+        // 写进去（线上确有这种房间，见 room aaa），所以清理列表必须并上同 URL 的预设 id。
+        // 以前只传素材 id：凡经"素材推送到房间"建的映射一条都删不掉，这些房间也进不了 affected，
+        // 于是既不通知设备也不清配置，现场能继续播被删素材最多 3 分钟（等心跳对账兜回来）。
+        // 预设查失败同样停手，理由与上面materials 查询一致：少一份 id 就是一份悬空引用。
+        const killPresets = (presetIds) => {
+          const killIds = ids.concat(presetIds);
+          withTransaction(async conn => {
+            const affected = await removeMaterialIdsFromRooms(conn, killIds);
+            await queryConnection(conn, 'DELETE FROM materials WHERE folder=?', [name]);
+            if (urls.length) {
+              const ph = urls.map(() => '?').join(',');
+              await queryConnection(conn, `DELETE FROM preset_materials WHERE url IN (${ph})`, urls);
+            }
+            return affected;
+          }, (deleteErr, affected) => {
+            if (deleteErr) return res.status(500).json({ error: '删除文件夹失败: ' + deleteErr.message });
+            const warnings = [];
+            const dir = __dirname + "/public/uploads/" + name;
+            try {
+              if (require('fs').existsSync(dir)) require('fs').rmSync(dir, { recursive: true });
+            } catch (e) { warnings.push('物理目录清理失败: ' + name); }
+            affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+            logAction('delete', 'folder', { folder: name, materials: ids.length, presets: presetIds.length, rooms_notified: affected.length });
+            res.json({ success: true, removed_materials: ids.length, rooms_notified: affected.length, warnings });
+          });
+        };
+        if (urls.length === 0) return killPresets([]);
+        const ph = urls.map(() => '?').join(',');
+        db.query(`SELECT id FROM preset_materials WHERE url IN (${ph})`, urls, (err2, presets) => {
+          if (err2) return res.status(500).json({ error: err2.message });
+          killPresets((presets || []).map(p => p.id));
         });
-      };
-      if (urls.length === 0) return killPresets([]);
-      const ph = urls.map(() => '?').join(',');
-      db.query(`SELECT id FROM preset_materials WHERE url IN (${ph})`, urls, (err2, presets) => {
-        if (err2) return res.status(500).json({ error: err2.message });
-        killPresets((presets || []).map(p => p.id));
+      });
     });
     });
   });
-});
 
 
 /**
@@ -3745,35 +3785,37 @@ app.delete("/api/materials/:id", (req, res) => {
   const id = req.params.id;
   const fs = require('fs');
 
-  db.query("SELECT * FROM materials WHERE id=?", [id], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!rows || !rows[0]) return res.status(404).json({ error: '素材不存在' });
-    const mat = rows[0];
+  guardPresetWrite(res, () => {
+    db.query("SELECT * FROM materials WHERE id=?", [id], (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      if (!rows || !rows[0]) return res.status(404).json({ error: '素材不存在' });
+      const mat = rows[0];
 
-    db.query("SELECT id FROM preset_materials WHERE url=?", [mat.url], (err1, presets) => {
-      if (err1) return res.status(500).json({ error: err1.message });
-      const presetIds = (presets || []).map(p => p.id);
-      const killIds = [id, ...presetIds];
-      const ph = killIds.map(() => '?').join(',');
-      withTransaction(async conn => {
-        const affected = await removeMaterialIdsFromRooms(conn, killIds);
-        await queryConnection(conn, `DELETE FROM materials WHERE id IN (${ph})`, killIds);
-        await queryConnection(conn, `DELETE FROM preset_materials WHERE id IN (${ph})`, killIds);
-        return affected;
-      }, (deleteErr, affected) => {
-        if (deleteErr) return res.status(500).json({ error: '删除素材失败: ' + deleteErr.message });
-        const warnings = [];
-        for (const f of [mat.url, mat.thumbnail]) {
-          const abs = f ? resolveUploadPath(f) : null;
-          if (!abs) continue;
-          try { fs.unlinkSync(abs); }
-          catch (e) {
-            if (e.code !== 'ENOENT') warnings.push('文件清理失败: ' + f);
+      db.query("SELECT id FROM preset_materials WHERE url=?", [mat.url], (err1, presets) => {
+        if (err1) return res.status(500).json({ error: err1.message });
+        const presetIds = (presets || []).map(p => p.id);
+        const killIds = [id, ...presetIds];
+        const ph = killIds.map(() => '?').join(',');
+        withTransaction(async conn => {
+          const affected = await removeMaterialIdsFromRooms(conn, killIds);
+          await queryConnection(conn, `DELETE FROM materials WHERE id IN (${ph})`, killIds);
+          await queryConnection(conn, `DELETE FROM preset_materials WHERE id IN (${ph})`, killIds);
+          return affected;
+        }, (deleteErr, affected) => {
+          if (deleteErr) return res.status(500).json({ error: '删除素材失败: ' + deleteErr.message });
+          const warnings = [];
+          for (const f of [mat.url, mat.thumbnail]) {
+            const abs = f ? resolveUploadPath(f) : null;
+            if (!abs) continue;
+            try { fs.unlinkSync(abs); }
+            catch (e) {
+              if (e.code !== 'ENOENT') warnings.push('文件清理失败: ' + f);
+            }
           }
-        }
-        logAction('delete', 'material', mat);
-        affected.forEach(rid => notifyRoomDevicesOfSync(rid));
-        res.json({ success: true, removed_presets: presetIds.length, rooms_notified: affected.length, warnings });
+          logAction('delete', 'material', mat);
+          affected.forEach(rid => notifyRoomDevicesOfSync(rid));
+          res.json({ success: true, removed_presets: presetIds.length, rooms_notified: affected.length, warnings });
+        });
       });
     });
   });
@@ -4549,20 +4591,52 @@ app.post('/api/rooms', (req, res) => {
     cfgStr = JSON.stringify(prep.cfg);
   }
   const id = 'room_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
-  withTransaction(async conn => {
-    await queryConnection(conn, 'INSERT INTO stores (name) VALUES (?) ON DUPLICATE KEY UPDATE name=name', [store_name]);
-    await queryConnection(conn, 'SELECT id FROM stores WHERE name = ? FOR UPDATE', [store_name]);
-    await queryConnection(conn,
-      'INSERT INTO rooms (id, store_name, name, folder_mappings, config) VALUES (?, ?, ?, ?, ?)',
-      [id, store_name, name, '{}', cfgStr]);
-    return { success: true, id, name, store_name };
-  }, (err, result) => {
-    if (err && err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
-    if (err) return res.status(500).json({ error: err.message });
-    logAction('create', 'room', { id, store_name, name });
-    res.json(result);
+  guardPresetWrite(res, () => {
+    validateNewPresetRefs(JSON.parse(cfgStr), {}, refErr => {
+      if (refErr) return res.status(refErr.status || 500).json({ error: refErr.message });
+      withTransaction(async conn => {
+        await queryConnection(conn, 'INSERT INTO stores (name) VALUES (?) ON DUPLICATE KEY UPDATE name=name', [store_name]);
+        await queryConnection(conn, 'SELECT id FROM stores WHERE name = ? FOR UPDATE', [store_name]);
+        await queryConnection(conn,
+          'INSERT INTO rooms (id, store_name, name, folder_mappings, config) VALUES (?, ?, ?, ?, ?)',
+          [id, store_name, name, '{}', cfgStr]);
+        return { success: true, id, name, store_name };
+      }, (err, result) => {
+        if (err && err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
+        if (err) return res.status(500).json({ error: err.message });
+        logAction('create', 'room', { id, store_name, name });
+        res.json(result);
+      });
+    });
   });
 });
+
+function roomPresetIds(cfg) {
+  const ids = new Set();
+  ['A', 'B'].forEach(scene => {
+    const mappings = cfg && cfg.scenes && cfg.scenes[scene] && cfg.scenes[scene].folder_mappings;
+    if (!mappings || typeof mappings !== 'object') return;
+    Object.values(mappings).forEach(value => normalizeMaterialIds(value).forEach(id => {
+      if (id.startsWith('pm_')) ids.add(id);
+    }));
+  });
+  return ids;
+}
+
+function validateNewPresetRefs(nextCfg, existingCfg, done) {
+  const existing = roomPresetIds(existingCfg);
+  const added = [...roomPresetIds(nextCfg)].filter(id => !existing.has(id));
+  if (!added.length) return done(null);
+  if (added.some(id => id.length > 36)) return done(Object.assign(new Error('预设素材 ID 无效'), { status: 400 }));
+  const placeholders = added.map(() => '?').join(',');
+  db.query(`SELECT id FROM preset_materials WHERE id IN (${placeholders})`, added, (err, rows) => {
+    if (err) return done(err);
+    const found = new Set((rows || []).map(row => row.id));
+    const missing = added.filter(id => !found.has(id));
+    if (missing.length) return done(Object.assign(new Error('预设素材已不存在，请刷新后重试'), { status: 409, missing }));
+    done(null);
+  });
+}
 
 // 【S-04i】 更新房间（PUT /api/rooms/:id，支持 scenes 合并保护）
 app.put('/api/rooms/:id', (req, res) => {
@@ -4577,45 +4651,50 @@ app.put('/api/rooms/:id', (req, res) => {
   // 【Bug Fix】当 config 包含 scenes 时，先读取 DB 中现有 config，合并后再保存
   // 避免 windows 字段被 incoming config 中的空数组覆盖
   if (config !== undefined) {
-    db.query('SELECT config, name FROM rooms WHERE id=?', [id], (errDb, rowsDb) => {
-      if (errDb) return res.status(500).json({ error: errDb.message });
-      if (!rowsDb || rowsDb.length === 0) return res.status(404).json({ error: '房间不存在' });
+    const saveConfig = () => {
+      db.query('SELECT config, name FROM rooms WHERE id=?', [id], (errDb, rowsDb) => {
+        if (errDb) return res.status(500).json({ error: errDb.message });
+        if (!rowsDb || rowsDb.length === 0) return res.status(404).json({ error: '房间不存在' });
 
-      if (baseRev && baseRev !== roomConfigRev(rowsDb[0])) {
-        return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试', config_rev: roomConfigRev(rowsDb[0]) });
-      }
-      var existingConfig = parseRoomConfig(rowsDb[0].config);
-      var roomName = rowsDb[0].name;
-      var targetName = (requestedName !== undefined && requestedName !== roomName) ? requestedName : null;
-
-      // config 允许字符串（前端就是这么发的）或对象；解析、scenes 脏键过滤、顶层继承、逐幕合并和
-      // 墙板字段的校验都在 prepareRoomConfig —— 与 POST /rooms 同一个入口，两边口径不会漂。
-      // 校验失败一律 res 返 400，绝不 throw：抛在 MySQL 回调里会被顶层 uncaughtException 吞掉，
-      // 那次请求永远挂着不返回，前端只看到"保存中…"转圈，且这个房间每次保存都稳定复现。
-      var prep = prepareRoomConfig(config, existingConfig);
-      if (prep.error) return res.status(400).json({ error: prep.error });
-      var cfg = prep.cfg;
-
-      var newCfgStr = JSON.stringify(cfg);
-      if (targetName) { updates.push('name=?'); values.push(targetName); }
-      updates.push('config=?'); values.push(newCfgStr);
-      values.push(id);
-      var whereRev = baseRev ? ' AND config<=>?' : '';
-      if (baseRev) values.push(rowsDb[0].config);
-      db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?' + whereRev, values, (err, result) => {
-        if (err) {
-          if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
-          return res.status(500).json({ error: err.message });
+        if (baseRev && baseRev !== roomConfigRev(rowsDb[0])) {
+          return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试', config_rev: roomConfigRev(rowsDb[0]) });
         }
-        if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config))) {
-          return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试' });
-        }
-        logAction('update', 'room', { id, name: targetName || roomName });
-        // 落库后由收敛点判定"是否真变了 / 该发哪条命令"，前端不再补 sync（见 notifyRoomConfigChanged）
-        notifyRoomConfigChanged(id, rowsDb[0].config, newCfgStr, 'PUT /rooms');
-        res.json({ success: true, config_rev: roomConfigRev({ config: newCfgStr }) });
+        var existingConfig = parseRoomConfig(rowsDb[0].config);
+        var roomName = rowsDb[0].name;
+        var targetName = (requestedName !== undefined && requestedName !== roomName) ? requestedName : null;
+
+        // config 允许字符串（前端就是这么发的）或对象；解析、scenes 脏键过滤、顶层继承、逐幕合并和
+        // 墙板字段的校验都在 prepareRoomConfig —— 与 POST /rooms 同一个入口，两边口径不会漂。
+        // 校验失败一律 res 返 400，绝不 throw：抛在 MySQL 回调里会被顶层 uncaughtException 吞掉，
+        // 那次请求永远挂着不返回，前端只看到"保存中…"转圈，且这个房间每次保存都稳定复现。
+        var prep = prepareRoomConfig(config, existingConfig);
+        if (prep.error) return res.status(400).json({ error: prep.error });
+        var cfg = prep.cfg;
+
+        validateNewPresetRefs(cfg, existingConfig, refErr => {
+          if (refErr) return res.status(refErr.status || 500).json({ error: refErr.message });
+          var newCfgStr = JSON.stringify(cfg);
+          if (targetName) { updates.push('name=?'); values.push(targetName); }
+          updates.push('config=?'); values.push(newCfgStr);
+          values.push(id);
+          var whereRev = baseRev ? ' AND config<=>?' : '';
+          if (baseRev) values.push(rowsDb[0].config);
+          db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?' + whereRev, values, (err, result) => {
+            if (err) {
+              if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
+              return res.status(500).json({ error: err.message });
+            }
+            if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config))) {
+              return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试' });
+            }
+            logAction('update', 'room', { id, name: targetName || roomName });
+            notifyRoomConfigChanged(id, rowsDb[0].config, newCfgStr, 'PUT /rooms');
+            res.json({ success: true, config_rev: roomConfigRev({ config: newCfgStr }) });
+          });
+        });
       });
-    });
+    };
+    guardPresetWrite(res, saveConfig);
     return;
   }
 
@@ -5045,7 +5124,8 @@ function initDatabase() {
         thumbnail VARCHAR(512),
         md5 VARCHAR(32),
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        INDEX idx_folder_id (folder_id)
+        INDEX idx_folder_id (folder_id),
+        UNIQUE KEY unique_folder_url (folder_id, url)
       )
     `),
     ddl(`
@@ -5132,6 +5212,7 @@ function initDatabase() {
     db.query('INSERT IGNORE INTO apk_version_state (id) VALUES (1)', err => err ? reject(err) : resolve());
   })).then(() => Promise.all([
     ensureDbIndex('apk_versions', 'unique_version_code', 'version_code', true),
+    ensureDbIndex('preset_materials', 'unique_folder_url', 'folder_id, url', true, true),
     ensureDbIndex('operation_logs', 'idx_action_created', 'action, created_at'),
     ensureDbIndex('operation_logs', 'idx_target_created', 'target, created_at'),
     ensureDbIndex('operation_logs', 'idx_created_at', 'created_at')

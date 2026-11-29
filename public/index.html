@@ -109,6 +109,8 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .card:hover .card-del{display:flex}
 .card:hover .card-preset{display:flex}
 .card-presetted{border:2px solid #28a745 !important}
+.card-preset:disabled{background:#555;color:#bbb;cursor:wait}
+.card-del:disabled{background:#555;color:#bbb;cursor:wait}
 .card-previewing{border:2px solid #e94560 !important}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,0.85);display:none;align-items:center;justify-content:center;z-index:100;backdrop-filter:blur(5px)}
 .modal.show{display:flex}
@@ -1238,11 +1240,7 @@ function sp(p, force) {
         // 切换到素材管理页时，清除设备相关的状态
         s.df = null;
         s.rf = null;
-        // s.pm 预设列表用于素材卡「预设」标记，进素材页时确保已加载
-        fetch('/api/preset/materials').then(function(r) { return r.json(); }).then(function(list) {
-            s.pm = Array.isArray(list) ? list : [];
-            lm();
-        }).catch(function() { lm(); });
+        lm();
     }
     else if (p === 'devices') {
         s.df = localStorage.getItem('xstore') || '默认店';
@@ -1300,8 +1298,8 @@ async function lm() {
     try {
         s.ms = asList(await apiGet('/api/materials'));
         _pruneMaterialSelection();
-        // 预设素材用于素材卡上的「预设」标记
-        s.pm = asList(await apiGet('/api/preset/materials'));
+        var presets = await _readPresetMaterials();
+        if (presets === null) return;
         // 所有房间：删除素材时要按房间清理映射
         s.rooms = asList(await apiGet('/api/rooms'));
         s.folders = asObj(await apiGet('/api/folders/notes'));
@@ -1428,7 +1426,8 @@ function rm() {
         h += '<div class="card ' + (sel ? 'selected' : '') + (isPreset ? ' card-presetted' : '') + '">';
         h += '<input type="checkbox" class="card-check" ' + (sel ? 'checked' : '') + ' onclick="event.stopPropagation();tc(\'' + escJsA(x.id) + '\')">';
         h += '<button class="card-del" title="删除素材（会先列出有多少预设和房间在用它）" onclick="dm(event,\'' + escJsA(x.id) + '\')">×</button>';
-        h += '<button class="card-preset" onclick="event.stopPropagation();cp2p(\'' + escJsA(x.id) + '\')" title="复制到预设">预设</button>';
+        var copying = !!((s._cp2pBusy || {})[x.id]);
+        h += '<button class="card-preset" onclick="event.stopPropagation();cp2p(\'' + escJsA(x.id) + '\')"' + (copying ? ' disabled title="复制中…"' : ' title="复制到预设"') + '>' + (copying ? '复制中…' : '预设') + '</button>';
         h += '<div class="card-pv" title="单击预览（Esc 关闭）" data-pv-url="' + escA(x.url) + '" data-pv-type="' + escA(x.type) + '" data-pv-thumb="' + escA(x.thumbnail) + '">' + thumb + '</div>';
         h += '<div class="card-name" title="' + escA(x.filename || x.name || '') + '">' + esc(x.filename || x.name) + '</div>';
         h += '</div>';
@@ -1633,32 +1632,38 @@ async function dm(e, id) {
 }
 
 async function cp2p(id) {
+    if (!s._cp2pBusy) s._cp2pBusy = {};
+    if (s._cp2pBusy[id]) return;
     var m = s.ms.find(function(x) { return x.id === id; });
     if (!m) { alert('素材未找到，请刷新页面后重试'); return; }
     var folder = s.f || '01';
-    // 本地这道判重只是省一次请求（拿的是本页的 s.pm 快照，另一标签页刚复制过就看不出来）；
-    // 真正的幂等在服务端【S-03f】：同 folder_id + 同 url 直接回原记录 + existed，
-    // 不再插第二条 —— 两条预设指向同一个物理文件，映射进房间后设备清单里就是两个同名条目。
     var existing = s.pm ? s.pm.filter(function(p) { return p.folder_id === folder && p.url === m.url; }) : [];
     if (existing.length > 0) { alert('该素材已在预设 ' + folder + ' 文件夹'); return; }
-    var r;
+    s._cp2pBusy[id] = true;
+    rm();
     try {
-        r = await apiPost('/api/preset/materials', {
-            folder_id: folder,
-            filename: m.filename || m.name,
-            url: m.url,
-            type: m.type || 'video',
-            thumbnail: m.thumbnail || null,
-            md5: m.md5 || null
-        });
-    } catch (e) {
-        alert('复制失败: ' + e.message);
-        return;
+        var r;
+        try {
+            r = await apiPost('/api/preset/materials', {
+                folder_id: folder,
+                filename: m.filename || m.name,
+                url: m.url,
+                type: m.type || 'video',
+                thumbnail: m.thumbnail || null,
+                md5: m.md5 || null
+            });
+        } catch (e) {
+            alert('复制失败: ' + e.message);
+            return;
+        }
+        lp(); lm();
+        if (r.existed) { alert('该素材已在预设 ' + folder + ' 文件夹（服务端判重，未重复添加）'); return; }
+        alert('已复制到预设素材 ' + folder + ' 文件夹');
+        logAction('cp2p', 'preset', { material_id: id, preset_id: r.id, folder: folder, filename: m.filename || m.name });
+    } finally {
+        delete s._cp2pBusy[id];
+        if (s.p === 'materials') rm();
     }
-    lp(); lm();
-    if (r.existed) { alert('该素材已在预设 ' + folder + ' 文件夹（服务端判重，未重复添加）'); return; }
-    alert('已复制到预设素材 ' + folder + ' 文件夹');
-    logAction('cp2p', 'preset', { material_id: id, preset_id: r.id, folder: folder, filename: m.filename || m.name });
 }
 
 // ==================== 设备管理 ====================
@@ -1671,11 +1676,10 @@ async function ld() {
     try {
         var devices = asList(await apiGet('/api/devices'));
         var materials = asList(await apiGet('/api/materials'));
-        var presets = asList(await apiGet('/api/preset/materials'));
-        if (seq !== s._ldSeq || s.p !== 'devices') return;
+        var presets = await _readPresetMaterials();
+        if (presets === null || seq !== s._ldSeq || s.p !== 'devices') return;
         s.ds = devices;
         s.ms = materials;
-        s.pm = presets;
     } catch (e) {
         if (seq === s._ldSeq && s.p === 'devices') console.error('ld() 读取失败:', e.message);
         return;
@@ -1717,10 +1721,25 @@ async function loadStores() {
 
 // 预设素材
 
+async function _readPresetMaterials() {
+    var seq = (s._pmDataSeq || 0) + 1;
+    s._pmDataSeq = seq;
+    try {
+        var list = asList(await apiGet('/api/preset/materials'));
+        if (seq !== s._pmDataSeq) return null;
+        s.pm = list;
+        return list;
+    } catch (e) {
+        if (seq !== s._pmDataSeq) return null;
+        throw e;
+    }
+}
+
 // 【F-03b】 预设素材页初始化 // async function lp()
 async function lp() {
     try {
-        s.pm = asList(await apiGet('/api/preset/materials'));
+        var presets = await _readPresetMaterials();
+        if (presets === null) return;
     } catch (e) {
         // 以前这里不判 res.ok：500 时 s.pm 成了 {error:…}，prm() 的 s.pm.filter 直接抛
         // TypeError，整个预设页一片空白，且没有任何提示说是接口挂了
@@ -1773,7 +1792,8 @@ function prm() {
             : kind === 'audio' ? '<div class="card-thumb">♪</div>'
             : (url ? '<img src="' + escA(url) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">?</div>');
         t += _resolutionBadge(x.resolution);
-        h += '<div class="card"><button class="card-del" title="删除预设（会先列出有多少房间在用它）" onclick="dpm(event,\'' + escJsA(x.id) + '\')">×</button>';
+        var deleting = !!((s._dpmBusy || {})[x.id]);
+        h += '<div class="card"><button class="card-del" onclick="dpm(event,\'' + escJsA(x.id) + '\')"' + (deleting ? ' disabled title="删除中…"' : ' title="删除预设（会先列出有多少房间在用它）"') + '>' + (deleting ? '…' : '×') + '</button>';
         h += '<div class="card-pv" title="单击预览（Esc 关闭）" data-pv-url="' + escA(url) + '" data-pv-type="' + escA(kind) + '" data-pv-thumb="' + escA(thumbUrl) + '">' + t + '</div>';
         h += '<div class="card-name" title="' + escA(x.filename || '') + '">' + esc(x.filename) + '</div></div>';
     });
@@ -1785,13 +1805,21 @@ function prm() {
 // 但那几间房会当场少一路画面（尤其 201 那种正在播预设的房间），所以照样不能盲删。
 async function dpm(e, id) {
     e.stopPropagation();
+    if (!s._dpmBusy) s._dpmBusy = {};
+    if (s._dpmBusy[id]) return;
+    s._dpmBusy[id] = true;
+    prm();
     var u;
     try {
         u = await apiGet('/api/preset/materials/' + encodeURIComponent(id) + '/usage');
     } catch (err) {
+        delete s._dpmBusy[id];
+        prm();
         alert('无法确认影响面，未删除：' + err.message);
         return;
     }
+    delete s._dpmBusy[id];
+    prm();
     var p = asObj(u.preset);
     var rooms = asList(u.rooms);
     var src = asList(u.src_materials);
@@ -1818,15 +1846,18 @@ async function dpm(e, id) {
             + '这条预设是它唯一的引用；删完文件还在磁盘上，但界面上再也找不到入口。</div>');
     }
     confirmModal('确认删除预设素材？', lines.join(''), '删除', async function() {
+        s._dpmBusy[id] = true;
+        prm();
         try {
             await apiCall('/api/preset/materials/' + encodeURIComponent(id), { method: 'DELETE' });
         } catch (e2) {
-            // 原来写的是 .then(function(){ lp(); lm(); })：失败既无提示，又会 lp() 把列表重刷回来
-            // （看着像"删了又自己长回来"）
             alert('删除失败: ' + e2.message);
             return;
+        } finally {
+            delete s._dpmBusy[id];
+            prm();
         }
-        s.pm = asList(s.pm).filter(function(x) { return x.id !== id; });   // 先就地摘掉，重拉前的这一屏不该还有它
+        s.pm = asList(s.pm).filter(function(x) { return x.id !== id; });
         prm();
         lp();
         lm();
@@ -2369,7 +2400,7 @@ function rmDevice() {
     for (var i = 1; i <= 30; i++) {
         var f = i.toString().padStart(2, '0');
         var act = s.f === f ? 'active' : '';
-        var ms = sceneFM[f] || [];
+        var ms = _materialIds(sceneFM[f]);
         h += '<div class="tab ' + act + '" onclick="sf(\'' + f + '\')"><span class="tab-n">' + f + '</span><span class="tab-d">' + (ms.length > 0 ? ms.length : '+') + '</span></div>';
     }
     h += '</div>';
@@ -2421,7 +2452,7 @@ function rmDevice() {
     
     // 以下是文件夹模式的内容，只在非窗口模式时渲染
     
-    var ms = sceneFM[s.f] || [];
+    var ms = _materialIds(sceneFM[s.f]);
     // 只显示已映射的素材
     var all = [];
     var unresolved = [];
@@ -2445,9 +2476,9 @@ function rmDevice() {
         + '<span style="display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap">'
         + '<span id="pvBar" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + _pvBarHtml() + '</span>'
         + '<button class="btn btn-sync" style="padding:5px 12px;font-size:var(--fs-meta);flex:0 0 auto" onclick="syncCurrentRoom()" title="让设备照着当前清单重新下一遍。配置改动一般会自己下发，这颗是手工补一次。">🔄 同步当前房间</button>'
-        + '<button class="btn btn-primary" style="padding:5px 15px;font-size:var(--fs-meta);flex:0 0 auto" title="只映射上方当前选中的 ' + esc(s.f || '') + ' 文件夹" onclick="mapPreset()">映射本文件夹预设</button>'
+        + '<button class="btn btn-primary" id="mapPresetFolderBtn" style="padding:5px 15px;font-size:var(--fs-meta);flex:0 0 auto" title="只映射上方当前选中的 ' + esc(s.f || '') + ' 文件夹" onclick="mapPreset()">映射本文件夹预设</button>'
         + '<button class="btn btn-sync" id="folderCopyBtn" style="padding:5px 10px;font-size:var(--fs-meta);flex:0 0 auto" title="把当前场景、当前文件夹 ' + esc(s.f || '') + ' 的素材清单复制到本店其它房间的同名文件夹——弹窗里勾选目标房间，没勾的一概不动（完全同步：多删少补、顺序一致；目标多出的素材会被移除）" onclick="copyFolderAll()">复制到房间</button>'
-        + '<button class="btn" style="padding:5px 10px;font-size:var(--fs-meta);background:#6c757d;color:#fff;flex:0 0 auto" title="把预设库 01-30 全部映射进当前场景，设备会照着清单整个下一遍（量大，会重建播放器）" onclick="mapPreset(\'ALL\')">映射整库</button>'
+        + '<button class="btn" id="mapPresetAllBtn" style="padding:5px 10px;font-size:var(--fs-meta);background:#6c757d;color:#fff;flex:0 0 auto" title="把预设库 01-30 全部映射进当前场景，设备会照着清单整个下一遍（量大，会重建播放器）" onclick="mapPreset(\'ALL\')">映射整库</button>'
         + '</span></div>';
     h2 += '<div class="mm-grid">';
     if (all.length === 0) {
@@ -7001,74 +7032,98 @@ async function _updateRoomConfig(roomId, mutate) {
     }
 }
 
+function _materialIds(value) {
+    if (typeof value === 'string') return value ? [value] : [];
+    if (!Array.isArray(value)) return [];
+    return Array.from(new Set(value.filter(function(id) { return typeof id === 'string' && id; })));
+}
+
 // 把预设库映射进"当前这一幕"。scope 省略 = 只映射房间视图上方选中的那个文件夹标签（s.f）；
 // scope === 'ALL' = 整个预设库（按钮组里的「整库」，把预设库当模板一次性铺满一幕时才用）。
 // 为什么默认要收窄到当前文件夹：以前这里无条件灌整库（那段代码里的 allPresets 从前叫
 // presetInFolder，是按文件夹映射年代留下的名字），停在 03 标签点一下按钮，
 // 设备就照着新清单把 01-30 整个下一遍，而界面下方"已映射素材"只渲染 s.f 那一格，
 // 看不出另外 29 档被塞了什么。整库那档保留成显式入口 + 二次确认，不再藏在默认行为里。
+function _paintMapPresetBusy(busy) {
+    [['mapPresetFolderBtn', '映射本文件夹预设'], ['mapPresetAllBtn', '映射整库']].forEach(function(item) {
+        var btn = document.getElementById(item[0]);
+        if (!btn) return;
+        btn.disabled = busy;
+        btn.textContent = busy ? '映射中…' : item[1];
+    });
+}
+
 async function mapPreset(scope) {
     var whole = (scope === 'ALL');
     if (!s.rf) { alert('请先选择房间'); return; }
+    if (s._mapPresetBusy) return;
+    var rid = s.rf;
+    var curS = s._curScene === 'B' ? 'B' : 'A';
     var fid = s.f;
-    // 与服务端 PRESET_FOLDER_RE 同形（01-30）。fid 会直接当 folder_mappings 的键写进 config，
-    // 非法键服务端 normalizeFolderMappings 会静默剪掉，而弹窗照样报"已映射 N 个" —— 那是假成功。
     if (!whole && (typeof fid !== 'string' || !/^(0[1-9]|[12]\d|30)$/.test(fid))) {
         alert('请先在上方选择一个素材文件夹标签（01-30）'); return;
     }
-    // 加载预设素材 + 素材库（去重要拿两边的 url 比）
-    var pm, ms;
+    s._mapPresetBusy = true;
+    _paintMapPresetBusy(true);
     try {
-        pm = asList(await apiGet('/api/preset/materials'));
-        ms = asList(await apiGet('/api/materials'));
-    } catch (e) { alert('读取素材列表失败: ' + e.message); return; }
-    // 只增不减：已映射的按 id/url 去重保留，本幕里多余的历史映射不会被这次操作清掉
-    //（"覆盖本幕"是删除语义 —— 摘掉映射设备就会删文件，且 folder_mappings 还有
-    //  doPushToRoom 这个写入者，两条链路互相覆盖会踩掉对方的成果，要做得先定归属规则）
-    var allPresets = whole ? pm : pm.filter(function(m) { return m.folder_id === fid; });
-    if (whole) {
-        if (pm.length === 0) { alert('预设素材库为空，先在素材页点素材上的「预设」复制'); return; }
-        if (!confirm('把预设库全部 ' + pm.length + ' 条素材映射进' + (s._curScene === 'B' ? '第二幕' : '第一幕')
-            + '的 01-30 各文件夹？\n设备会按新清单把缺的素材全部下载到本机。')) return;
-    } else if (allPresets.length === 0) {
-        alert('预设库 ' + fid + ' 文件夹是空的：先在素材页选中该文件夹，再点素材上的「预设」按钮复制');
-        return;
-    }
-    var curS = s._curScene === 'B' ? 'B' : 'A';
-    var count = 0, skipped = 0, result;
-    try {
-        await flushAutoSync();
-        result = await _updateRoomConfig(s.rf, function (cfg) {
-            count = 0;
-            skipped = 0;
-            var folderMs = cfg.scenes[curS].folder_mappings || {};
-            allPresets.forEach(function(m) {
-                var fid = m.folder_id;
-                if (typeof fid !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(fid) || !m.id) { skipped++; return; }
-                if (!Array.isArray(folderMs[fid])) folderMs[fid] = [];
-                var alreadyAdded = folderMs[fid].some(function(existingId) {
-                    var existingPreset = pm.find(function(p) { return p.id === existingId; });
-                    if (existingPreset && existingPreset.url === m.url) return true;
-                    var existingMaterial = ms.find(function(mat) { return mat.id === existingId; });
-                    if (existingMaterial && existingMaterial.url === m.url) return true;
-                    return existingId === m.id;
+        var pm, ms;
+        try {
+            pm = asList(await apiGet('/api/preset/materials'));
+            ms = asList(await apiGet('/api/materials'));
+        } catch (e) { alert('读取素材列表失败: ' + e.message); return; }
+        if (s.rf !== rid || (s._curScene === 'B' ? 'B' : 'A') !== curS || (!whole && s.f !== fid)) {
+            alert('房间或场景已切换，本次映射已取消，请重新操作'); return;
+        }
+        var allPresets = whole ? pm : pm.filter(function(m) { return m.folder_id === fid; });
+        if (whole) {
+            if (pm.length === 0) { alert('预设素材库为空，先在素材页点素材上的「预设」复制'); return; }
+            if (!confirm('把预设库全部 ' + pm.length + ' 条素材映射进' + (curS === 'B' ? '第二幕' : '第一幕')
+                + '的 01-30 各文件夹？\n设备会按新清单把缺的素材全部下载到本机。')) return;
+        } else if (allPresets.length === 0) {
+            alert('预设库 ' + fid + ' 文件夹是空的：先在素材页选中该文件夹，再点素材上的「预设」按钮复制');
+            return;
+        }
+        var count = 0, skipped = 0, result;
+        try {
+            await flushAutoSync();
+            if (s.rf !== rid || (s._curScene === 'B' ? 'B' : 'A') !== curS || (!whole && s.f !== fid)) {
+                alert('房间或场景已切换，本次映射已取消，请重新操作'); return;
+            }
+            result = await _updateRoomConfig(rid, function (cfg) {
+                count = 0;
+                skipped = 0;
+                var folderMs = cfg.scenes[curS].folder_mappings || {};
+                allPresets.forEach(function(m) {
+                    var cell = m.folder_id;
+                    if (typeof cell !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(cell) || !m.id) { skipped++; return; }
+                    var ids = _materialIds(folderMs[cell]);
+                    var alreadyAdded = ids.some(function(existingId) {
+                        var existingPreset = pm.find(function(p) { return p.id === existingId; });
+                        if (existingPreset && existingPreset.url === m.url) return true;
+                        var existingMaterial = ms.find(function(mat) { return mat.id === existingId; });
+                        if (existingMaterial && existingMaterial.url === m.url) return true;
+                        return existingId === m.id;
+                    });
+                    if (!alreadyAdded) { ids.push(m.id); count++; }
+                    folderMs[cell] = ids;
                 });
-                if (!alreadyAdded) { folderMs[fid].push(m.id); count++; }
+                cfg.scenes[curS].folder_mappings = folderMs;
             });
-            cfg.scenes[curS].folder_mappings = folderMs;
+        } catch (e) { alert('映射保存失败: ' + e.message); return; }
+        var r = result.room;
+        alert((whole ? '已把预设库全部素材中的 ' : '已把预设库 ' + fid + ' 里的 ') + count + ' 条新素材映射进'
+            + (curS === 'A' ? '第一幕' : '第二幕') + (whole ? '' : '的 ' + fid + ' 文件夹')
+            + '（同文件夹里已有同文件的会跳过' + (skipped > 0 ? '；另有 ' + skipped + ' 条文件夹名非法，已跳过' : '') + '）');
+        lr();
+        logAction('preset_map', 'room', {
+            room_id: rid, room_name: r.name, store_name: r.store_name || r.store,
+            scope: whole ? 'ALL' : fid, scene: curS, count: count
         });
-    } catch (e) { alert('映射保存失败: ' + e.message); return; }
-    var r = result.room;
-    alert((whole ? '已把预设库全部素材中的 ' : '已把预设库 ' + fid + ' 里的 ') + count + ' 条新素材映射进'
-        + (curS === 'A' ? '第一幕' : '第二幕') + (whole ? '' : '的 ' + fid + ' 文件夹')
-        + '（同文件夹里已有同文件的会跳过' + (skipped > 0 ? '；另有 ' + skipped + ' 条文件夹名非法，已跳过' : '') + '）');
-    lr();
-    // PUT /api/rooms/:id 落库后服务端收敛点已比较映射指纹并通知设备，这里不再补 doSyncRoom
-    logAction('preset_map', 'room', {
-        room_id: s.rf, room_name: r.name, store_name: r.store_name || r.store,
-        scope: whole ? 'ALL' : fid, count: count
-    });
-    updateRoomDebugToggle();
+        updateRoomDebugToggle();
+    } finally {
+        s._mapPresetBusy = false;
+        _paintMapPresetBusy(false);
+    }
 }
 
 // 文件夹级「复制到房间」：把当前房间、当前幕、当前文件夹的素材清单覆盖到本店其它房间的同名文件夹。
@@ -7078,38 +7133,39 @@ async function mapPreset(scope) {
 async function copyFolderAll() {
     var fid = s.f;
     if (!s.rf) { alert('请先选择房间'); return; }
+    var rid = s.rf;
     if (typeof fid !== 'string' || !/^(0[1-9]|[12]\d|30)$/.test(fid)) { alert('请先在上方选择一个素材文件夹标签（01-30）'); return; }
     if (s._folderCopying) return;
     var curS = s._curScene === 'B' ? 'B' : 'A';
-    var cur = (s.rooms || []).find(function (r) { return r && r.id === s.rf; });
+    var cur = (s.rooms || []).find(function (r) { return r && r.id === rid; });
     var store = cur && cur.store_name;
     if (!store) {
-        try { cur = await apiGet('/api/rooms/' + encodeURIComponent(s.rf)); store = cur && cur.store_name; }
+        try { cur = await apiGet('/api/rooms/' + encodeURIComponent(rid)); store = cur && cur.store_name; }
         catch (e) { /* 下面统一报错 */ }
     }
     if (!store) { alert('拿不到当前房间的店铺，无法确定复制范围。'); return; }
     var src, list;
     try {
         await flushAutoSync();
-        var srcRoom = await apiGet('/api/rooms/' + encodeURIComponent(s.rf));
+        var srcRoom = await apiGet('/api/rooms/' + encodeURIComponent(rid));
         if (!srcRoom || srcRoom.error) throw new Error((srcRoom && srcRoom.error) || '房间不存在');
-        src = ((_loadRoomCfg(srcRoom).scenes[curS].folder_mappings || {})[fid] || []).slice();
+        src = _materialIds(((_loadRoomCfg(srcRoom).scenes[curS].folder_mappings || {})[fid]));
         list = asList(await apiGet('/api/rooms?store=' + encodeURIComponent(store)));
     } catch (e) { alert('读取房间配置失败: ' + e.message); return; }
-    var others = list.filter(function (r) { return r && r.id !== s.rf; });
+    var others = list.filter(function (r) { return r && r.id !== rid; });
     if (!others.length) { alert('本店没有其它房间可复制。'); return; }
-    var note = '源：' + esc((cur && cur.name) || s.rf) + ' · ' + (curS === 'A' ? '第一幕' : '第二幕')
+    var note = '源：' + esc((cur && cur.name) || rid) + ' · ' + (curS === 'A' ? '第一幕' : '第二幕')
         + ' / ' + esc(fid) + ' · ' + src.length + ' 条素材。<br>'
         + '勾中的房间：同名文件夹整体替换（多删少补、顺序一致），目标多出的素材会被移除；当前清单为空则清空目标。<br>'
         + '没勾的房间、其它文件夹、其它幕与其它店铺一概不动。';
     pickRoomsModal('复制到房间', others, note, '开始复制', function (targets) {
-        _runFolderCopy(targets, src, fid, curS, store, cur);
+        _runFolderCopy(targets, src, fid, curS, store, cur, rid);
     });
 }
 
 // 勾选完之后的落库：逐房间独立，一间读/写失败（404、断网、config 是脏 JSON）不带走后面的，
 // 也不把没落地的报成成功。
-async function _runFolderCopy(targets, src, fid, curS, store, cur) {
+async function _runFolderCopy(targets, src, fid, curS, store, cur, sourceRoomId) {
     s._folderCopying = true;
     var btn = document.getElementById('folderCopyBtn');
     if (btn) btn.disabled = true;
@@ -7134,7 +7190,7 @@ async function _runFolderCopy(targets, src, fid, curS, store, cur) {
     alert('已把 ' + fid + ' 文件夹（' + (curS === 'A' ? '第一幕' : '第二幕') + '）同步到 ' + ok + ' 间房'
         + (bad.length ? '，' + bad.length + ' 间失败：\n' + bad.join('\n') : ''));
     logAction('folder_copy_all', 'room', {
-        room_id: s.rf, room_name: cur && cur.name, store_name: store,
+        room_id: sourceRoomId || (cur && cur.id), room_name: cur && cur.name, store_name: store,
         scene: curS, folder: fid, count: src.length, ok: ok, failed: bad.length,
         targets: targets.map(function (t) { return t.name || t.id; })
     });
@@ -7238,9 +7294,8 @@ async function logAction(action, type, detail) {
 
 
 // 【F-08】 删除房间素材（发MQTT）// async function rmRoomMat()
-// 只调一次 DELETE /materials：服务端自己会清 A/B 两幕的同编号映射并写库，
-// 再由 notifyRoomConfigChanged 收敛点发 delete_material + sync。
-// 以前这里先自行 PUT config 再 DELETE 再 doSyncRoom —— 三次写两次通知，设备连着重试三轮。
+// 只移除 ?scene= 指定的一幕；服务端按真实命中的文件夹下发删除与同步。
+// 接口成功只代表云端已落库并发出命令，不代表设备已经执行。
 async function rmRoomMat(e, mid) {
     e.stopPropagation();
     if (!s.rf) return;
@@ -7258,7 +7313,7 @@ async function rmRoomMat(e, mid) {
         var delD = await delR.json();
         ok = !!(delD && delD.success);
         if (ok) {
-            setMc('<div style="padding:30px;text-align:center;color:#4caf50">✅ 删除指令已发送（' + (delD.sent||0) + '台设备收到），设备将自动同步</div>');
+            setMc('<div style="padding:30px;text-align:center;color:#4caf50">已从房间移除，删除指令已下发（' + (delD.sent||0) + ' 条），设备将自动同步</div>');
         } else {
             setMc('<div style="padding:30px;text-align:center;color:#f44336">❌ 删除失败: ' + esc((delD && delD.error)||'') + '</div>');
         }
@@ -7567,7 +7622,7 @@ async function loadPushRooms() {
             h += '<span>' + esc(room.name) + '</span>';
             h += '</label>';
         });
-        h += '<div style="margin-top:20px"><button class="btn btn-primary" onclick="doPushToRoom()">确认推送</button> <button class="btn" onclick="closeModal()">取消</button></div>';
+        h += '<div style="margin-top:20px"><button class="btn btn-primary" id="pushConfirmBtn" onclick="doPushToRoom()">确认推送</button> <button class="btn" onclick="closeModal()">取消</button></div>';
         div.innerHTML = h;
     } catch(e) {
         if (!_pushRoomsCurrent(seq, store, div)) return;
@@ -7578,78 +7633,94 @@ async function loadPushRooms() {
 
 var _pushRooms = [];   // 推送弹窗本次列出的房间（只用于回显名字，不碰全局 s.rooms）
 
+function _paintPushBusy(busy) {
+    ['pushConfirmBtn', 'pushStore', 'pushSceneA', 'pushSceneB'].forEach(function(id) {
+        var el = document.getElementById(id);
+        if (el) el.disabled = busy;
+    });
+    var btn = document.getElementById('pushConfirmBtn');
+    if (btn) btn.textContent = busy ? '推送中…' : '确认推送';
+    document.querySelectorAll('.room-check').forEach(function(el) { el.disabled = busy; });
+}
+
 async function doPushToRoom() {
+    if (s._pushBusy) return;
     var checks = document.querySelectorAll('.room-check:checked');
     if (checks.length === 0) { alert('请至少选择一个房间'); return; }
     var roomIds = Array.from(checks).map(function(c) { return c.value; });
-    // 推送是「现拉整份 config → 只改 folder_mappings → 全量 PUT」，本机还压在防抖队列里的
-    // 窗口编辑若没先落库，就会被这份旧 windows 覆盖 —— 先等它写完（队列只涉及当前房间，一次就够）。
-    await flushAutoSync();
-    var totalCount = 0;
-    var scene = _pushScene; // 'A' 或 'B'
-    var doneIds = [];
-    var failed = [];
-    // 逐房间独立：一只房间读/写失败（404、网络断、config 是脏 JSON）不能把后面的带走，
-    // 更不能照样弹"已推送到 N 个房间"——那是把没落地的操作报成成功。
-    for (var i = 0; i < roomIds.length; i++) {
-        var roomId = roomIds[i];
-        try {
-            var added = 0;
-            await _updateRoomConfig(roomId, function (config, roomObj) {
-                added = 0;
-                if (!roomObj.config) {
-                    var legacy = {};
-                    try { legacy = roomObj.folder_mappings ? (typeof roomObj.folder_mappings === 'string' ? JSON.parse(roomObj.folder_mappings) : roomObj.folder_mappings) : {}; } catch (e2) { legacy = {}; }
-                    config.scenes.A.folder_mappings = (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) ? legacy : {};
-                    config.scenes.A.windows = Array.isArray(config.windows) ? config.windows : [];
-                    delete config.windows;
-                }
-                var folderMs = config.scenes[scene].folder_mappings;
-                s.pushMs.forEach(function(mat) {
-                    var folder = mat.folder || '01';
-                    if (!folderMs[folder]) folderMs[folder] = [];
-                    var exists = folderMs[folder].some(function(existingId) {
-                        var materialInMs = s.ms ? s.ms.find(function(x) { return x.id === existingId; }) : null;
-                        var materialInPm = s.pm ? s.pm.find(function(x) { return x.id === existingId; }) : null;
-                        return existingId === mat.id ||
-                               (materialInMs && materialInMs.url === mat.url) ||
-                               (materialInPm && materialInPm.url === mat.url);
-                    });
-                    if (!exists) { folderMs[folder].push(mat.id); added++; }
-                });
-                config.scenes[scene].folder_mappings = folderMs;
-            });
-            doneIds.push(roomId);
-            totalCount += added;
-            // 不用再补 POST /sync：PUT /api/rooms/:id 落库后经服务端收敛点比对配置指纹，
-            // 映射真的变了才给该房间已授权设备发 sync_room_materials（以前一轮推送要通知三遍）
-        } catch (e) {
-            failed.push(roomId + '（' + e.message + '）');
-        }
-    }
-    var summary = '已推送到 ' + doneIds.length + ' 个房间（' + (scene === 'A' ? '第一幕' : '第二幕') + '），共' + totalCount + '个素材，已通知设备同步';
-    if (failed.length > 0) summary += '\n\n失败 ' + failed.length + ' 个：\n' + failed.join('\n');
-    alert(summary);
-    closeModal();
-    // 刷新当前显示
-    if (s.df) lr();
-    // 记录操作日志（只记真的落库成功的那些房间）
-    var pushStore = document.getElementById('pushStore') ? document.getElementById('pushStore').value : '';
-    var roomNames = doneIds.map(function(rid) {
+    var mats = (s.pushMs || []).slice();
+    var materials = (s.ms || []).slice();
+    var presets = (s.pm || []).slice();
+    var scene = _pushScene === 'B' ? 'B' : 'A';
+    var storeEl = document.getElementById('pushStore');
+    var pushStore = storeEl ? storeEl.value : '';
+    var roomNames = roomIds.map(function(rid) {
         var r = _pushRooms.find(function(x) { return x.id === rid; });
         if (r && r.name) return r.name;
         var cb = document.querySelector('.room-check[value="' + rid + '"]');
         return cb && cb.getAttribute('data-name') ? cb.getAttribute('data-name') : rid;
     });
-    logAction('push', 'room', {
-        room_ids: doneIds, room_names: roomNames, store_name: pushStore,
-        material_ids: s.pushMs.map(function(mat) { return mat.id; }),
-        material_names: s.pushMs.map(function(mat) { return mat.filename || mat.name; }),
-        total: totalCount,
-        failed: failed.length ? failed : undefined,
-        scene: scene,
-        scene_name: scene === 'A' ? '第一幕' : '第二幕'
-    });
+    if (!mats.length) { alert('勾选的素材已不存在，请刷新后重新选择'); return; }
+    s._pushBusy = true;
+    _paintPushBusy(true);
+    try {
+        await flushAutoSync();
+        var totalCount = 0;
+        var doneIds = [];
+        var failed = [];
+        for (var i = 0; i < roomIds.length; i++) {
+            var roomId = roomIds[i];
+            try {
+                var added = 0;
+                await _updateRoomConfig(roomId, function (config, roomObj) {
+                    added = 0;
+                    if (!roomObj.config) {
+                        var legacy = {};
+                        try { legacy = roomObj.folder_mappings ? (typeof roomObj.folder_mappings === 'string' ? JSON.parse(roomObj.folder_mappings) : roomObj.folder_mappings) : {}; } catch (e2) { legacy = {}; }
+                        config.scenes.A.folder_mappings = (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) ? legacy : {};
+                        config.scenes.A.windows = Array.isArray(config.windows) ? config.windows : [];
+                        delete config.windows;
+                    }
+                    var folderMs = config.scenes[scene].folder_mappings;
+                    mats.forEach(function(mat) {
+                        var folder = mat.folder || '01';
+                        var ids = _materialIds(folderMs[folder]);
+                        var exists = ids.some(function(existingId) {
+                            var materialInMs = materials.find(function(x) { return x.id === existingId; });
+                            var materialInPm = presets.find(function(x) { return x.id === existingId; });
+                            return existingId === mat.id ||
+                                   (materialInMs && materialInMs.url === mat.url) ||
+                                   (materialInPm && materialInPm.url === mat.url);
+                        });
+                        if (!exists) { ids.push(mat.id); added++; }
+                        folderMs[folder] = ids;
+                    });
+                    config.scenes[scene].folder_mappings = folderMs;
+                });
+                doneIds.push(roomId);
+                totalCount += added;
+            } catch (e) {
+                failed.push(roomId + '（' + e.message + '）');
+            }
+        }
+        var summary = '已推送到 ' + doneIds.length + ' 个房间（' + (scene === 'A' ? '第一幕' : '第二幕') + '），共' + totalCount + '个素材，已下发同步指令';
+        if (failed.length > 0) summary += '\n\n失败 ' + failed.length + ' 个：\n' + failed.join('\n');
+        alert(summary);
+        closeModal();
+        if (s.df) lr();
+        logAction('push', 'room', {
+            room_ids: doneIds, room_names: roomNames.filter(function(name, idx) { return doneIds.indexOf(roomIds[idx]) >= 0; }), store_name: pushStore,
+            material_ids: mats.map(function(mat) { return mat.id; }),
+            material_names: mats.map(function(mat) { return mat.filename || mat.name; }),
+            total: totalCount,
+            failed: failed.length ? failed : undefined,
+            scene: scene,
+            scene_name: scene === 'A' ? '第一幕' : '第二幕'
+        });
+    } finally {
+        s._pushBusy = false;
+        _paintPushBusy(false);
+    }
 }
 
 document.onkeydown = function(e) { if (e.key === 'Escape') { closeModal(); } };

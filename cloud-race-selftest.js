@@ -135,7 +135,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     const nodes = { 'folder-info-name': { innerText: '' }, 'folder-info-note': { innerText: '' } };
     let renders = 0;
     const env = { s, apiGet: async url => url === '/api/materials' ? gate.promise : url === '/api/preset/materials' ? [] : url === '/api/rooms' ? [] : { '02': '新备注' },
-      asList: x => x, asObj: x => x, _pruneMaterialSelection() {}, rf() {}, rm() { renders++; },
+      asList: x => x, asObj: x => x, _readPresetMaterials: async () => [], _pruneMaterialSelection() {}, rf() {}, rm() { renders++; },
       document: { getElementById: id => nodes[id] }, console };
     const api = funcs(env, between(html, 'async function lm() {', 'function rf()'), '{lm: lm}');
     const work = api.lm();
@@ -202,7 +202,9 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
       throw new Error('unexpected SQL ' + sql);
     } };
     const env = { app: { delete(p, fn) { handler = fn; } }, db, isSafeFolderName: () => true, isSceneKey: () => true,
-      parseRoomConfig: JSON.parse, normalizeMaterialIds: x => Array.isArray(x) ? x : [], roomConfigRev: () => 'rev1',
+      parseRoomConfig: JSON.parse, normalizeMaterialIds: x => Array.isArray(x) ? x : [],
+      prefixedFolderKey: (scene, folder) => folder.length === 3 && folder[0] === scene ? folder : scene + folder,
+      roomConfigRev: () => 'rev1',
       publishToDeviceCommand: (...args) => sent.push(args), notifyRoomConfigChanged() { throw new Error('must not notify'); }, logAction() {}, console };
     funcs(env, between(server, "app.delete('/api/rooms/:roomId/materials/:materialId'", '// 【S-05b】'), 'null');
     let status = 200, body;
@@ -211,6 +213,39 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     eq('CAS 冲突返回 409', status, 409);
     eq('CAS 冲突不下发设备删除命令', sent.length, 0);
     eq('CAS 冲突不伪装成功', body.success, undefined);
+  }
+
+  {
+    let handler;
+    const sent = [], notices = [];
+    let stored = JSON.stringify({ scenes: { A: { folder_mappings: { 'A03': ['m1'], '01': ['m2'], 'bad/key': ['m3'] } }, B: { folder_mappings: { '03': ['m1'] } } } });
+    const db = { query(sql, args, cb) {
+      if (sql.includes('UNION SELECT')) return cb(null, [{ filename: 'a.mp4' }]);
+      if (sql.startsWith('SELECT config')) return cb(null, [{ config: stored }]);
+      if (sql.startsWith('UPDATE rooms')) { stored = args[0]; return cb(null, { affectedRows: 1 }); }
+      if (sql.startsWith('SELECT id, fingerprint')) return cb(null, [{ id: 'd1' }, { id: 'd2' }]);
+      throw new Error('unexpected SQL ' + sql);
+    } };
+    const env = { app: { delete(p, fn) { handler = fn; } }, db, isSafeFolderName: x => typeof x === 'string' && /^[A-Za-z0-9_-]{1,10}$/.test(x), isSceneKey: () => true,
+      parseRoomConfig: JSON.parse, normalizeMaterialIds: v => Array.isArray(v) ? v : typeof v === 'string' ? [v] : [],
+      prefixedFolderKey: (scene, folder) => folder.length === 3 && folder[0] === scene ? folder : scene + folder,
+      roomConfigRev: () => 'rev1', publishToDeviceCommand: (...args) => sent.push(args),
+      notifyRoomConfigChanged(rid, oldCfg, newCfg, source, cb) { notices.push([rid, oldCfg, newCfg]); cb(1); }, logAction() {}, console };
+    funcs(env, between(server, "app.delete('/api/rooms/:roomId/materials/:materialId'", '// 【S-05b】'), 'null');
+    const call = materialId => new Promise(resolve => {
+      const res = { status(v) { this.code = v; return this; }, json(body) { resolve({ status: this.code || 200, body }); } };
+      handler({ params: { roomId: 'r1', materialId }, query: { folder: '09', scene: 'A' } }, res);
+    });
+    const removedRes = await call('m1');
+    eq('房间移除按真实命中目录下发', sent.map(x => x[1].folder), ['A03', 'A03']);
+    eq('已带幕前缀目录不重复叠加', sent.every(x => x[1].folder !== 'AA03'), true);
+    eq('删除指令计数按实际下发条数', removedRes.body.sent, 2);
+    eq('另一幕同 ID 映射保留', JSON.parse(stored).scenes.B.folder_mappings['03'], ['m1']);
+    sent.length = 0;
+    const absentRes = await call('gone');
+    eq('未映射素材不发本地删除命令', [sent.length, absentRes.body.sent, absentRes.body.was_removed], [0, 0, false]);
+    const unsafeRes = await call('m3');
+    eq('非法历史目录清映射但不虚报删除指令', [sent.length, unsafeRes.body.sent, unsafeRes.body.was_removed], [0, 0, true]);
   }
 
   console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败');

@@ -46,6 +46,8 @@ function loadRoute(start, end, responder, extra) {
     publishToDeviceCommand: (...args) => { events.push('publish'); published.push(args); },
     normalizeStoreName: nameApi.normalizeStoreName,
     normalizeRoomName: nameApi.normalizeRoomName,
+    guardPresetWrite: (res, work) => work(),
+    validateNewPresetRefs: (nextCfg, existingCfg, done) => done(null),
     crypto,
     padPairTails: new Map(),
     console: { log() {} }

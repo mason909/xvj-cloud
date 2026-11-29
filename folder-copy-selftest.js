@@ -52,6 +52,7 @@ function mkEnv(opts) {
       if (opts.failGet && opts.failGet.indexOf(id) >= 0) throw new Error('HTTP 500');
       const r = rooms[id];
       if (!r) return { error: '房间不存在' };
+      if (id === 'cur' && typeof opts.onSourceRead === 'function') opts.onSourceRead();
       return JSON.parse(JSON.stringify(r));
     }
     throw new Error('unexpected GET ' + url);
@@ -76,6 +77,11 @@ function mkEnv(opts) {
     asList: function (x) { return Array.isArray(x) ? x : []; },
     flushAutoSync: async function () {},
     _loadRoomCfg: loadRoomCfg,
+    _materialIds: function(v) {
+        if (typeof v === 'string') return v ? [v] : [];
+        if (!Array.isArray(v)) return [];
+        return Array.from(new Set(v.filter(function(id) { return typeof id === 'string' && id; })));
+    },
     _updateRoomConfig: updateRoomConfig,
     esc: function (x) { return String(x); },
     alert: function (m) { env.alerts.push(m); },
@@ -90,8 +96,8 @@ function mkEnv(opts) {
     lr: function () { env._lr = (env._lr || 0) + 1; },
     logAction: function (a, t, d) { env.logs.push({ action: a, data: d }); }
   };
-  const api = new Function('apiGet', 'apiCall', 'asList', 'flushAutoSync', '_loadRoomCfg', '_updateRoomConfig', 'esc', 'alert', 'pickRoomsModal', 'document', 'lr', 'logAction', 's', block + '\nreturn {copyFolderAll: copyFolderAll};')(
-    envApi.apiGet, envApi.apiCall, envApi.asList, envApi.flushAutoSync, envApi._loadRoomCfg,
+  const api = new Function('apiGet', 'apiCall', 'asList', 'flushAutoSync', '_loadRoomCfg', '_materialIds', '_updateRoomConfig', 'esc', 'alert', 'pickRoomsModal', 'document', 'lr', 'logAction', 's', block + '\nreturn {copyFolderAll: copyFolderAll};')(
+    envApi.apiGet, envApi.apiCall, envApi.asList, envApi.flushAutoSync, envApi._loadRoomCfg, envApi._materialIds,
     envApi._updateRoomConfig, envApi.esc, envApi.alert, envApi.pickRoomsModal, envApi.document, envApi.lr, envApi.logAction, env.s
   );
   env.copy = api.copyFolderAll;
@@ -171,6 +177,22 @@ const run = async (env) => { await env.copy(); await new Promise(r => setTimeout
   eq('勾中房间被替换', env.puts[0].cfg.scenes.A.folder_mappings['03'], ['m1', 'm2']);
   eq('没勾的房间未被读也未被写', { gets: env.gets.indexOf('/api/rooms/r3') >= 0, put: env.puts.some(p => p.url === '/api/rooms/r3') }, { gets: false, put: false });
   eq('审计记下勾选目标', env.logs.find(l => l.action === 'folder_copy_all').data.targets, ['r2']);
+
+  // 3c) 读取源房间时切房/切幕，本次仍按点击时上下文复制，审计也归属源房间
+  let raceEnv;
+  raceEnv = mkEnv({
+    onSourceRead: function() { raceEnv.s.rf = 'r2'; raceEnv.s._curScene = 'B'; raceEnv.s.f = '04'; },
+    rooms: {
+      cur: room({ id: 'cur', scenes: { A: { folder_mappings: { '03': 'm1' } }, B: { folder_mappings: { '03': ['b1'] } } } }),
+      r2: room({ id: 'r2', scenes: { A: { folder_mappings: {} }, B: { folder_mappings: { '03': ['keepB'] } } } }),
+      r3: room({ id: 'r3', scenes: { A: { folder_mappings: {} }, B: { folder_mappings: {} } } })
+    }
+  });
+  await run(raceEnv);
+  eq('切房后源房间与候选范围不漂', raceEnv.picked, ['r2', 'r3']);
+  eq('切房后仍复制原幕原格', raceEnv.puts.map(function(p) { return p.cfg.scenes.A.folder_mappings['03']; }), [['m1'], ['m1']]);
+  eq('切房后不碰新选中的 B 幕', raceEnv.puts.every(function(p) { return p.cfg.scenes.B.folder_mappings['03'] !== 'b1'; }), true);
+  eq('复制审计保留源房间与原幕', [raceEnv.logs[0].data.room_id, raceEnv.logs[0].data.scene, raceEnv.logs[0].data.folder], ['cur', 'A', '03']);
 
   // 4) 单间失败不拦后面
   env = mkEnv({
