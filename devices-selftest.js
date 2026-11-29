@@ -26,8 +26,11 @@ function loadRoute(start, end, state, opts) {
     if (sql.includes('SELECT authorized, status FROM devices')) return Promise.resolve(state.device ? [{ authorized: state.device.authorized, status: state.device.status }] : []);
     if (sql.includes('SELECT status FROM devices')) return Promise.resolve(state.device ? [{ status: state.device.status }] : []);
     if (sql.includes('SELECT id, status FROM devices')) return Promise.resolve(state.device ? [{ id: state.device.id, status: state.device.status }] : []);
+    if (sql.includes('SELECT name, fingerprint, authorized, status, store FROM devices')) return Promise.resolve(state.device ? [state.device] : []);
     if (sql.includes('SELECT name, fingerprint, authorized, status FROM devices')) return Promise.resolve(state.device ? [state.device] : []);
-    if (sql.includes('SELECT id, name, config FROM rooms')) return Promise.resolve(state.room ? [state.room] : []);
+    if (sql.includes('SELECT id, name, store_name, config FROM rooms')) return Promise.resolve(state.room ? [Object.assign({ store_name: 'S' }, state.room)] : []);
+    if (sql.includes('SELECT id, store_name FROM rooms')) return Promise.resolve(state.room ? [Object.assign({ store_name: 'S' }, state.room)] : []);
+    if (sql.includes('SELECT id, name, config FROM rooms')) return Promise.resolve(state.room ? [Object.assign({ store_name: 'S' }, state.room)] : []);
     if (sql.includes('SELECT id FROM rooms')) return Promise.resolve(state.room ? [{ id: state.room.id }] : []);
     return Promise.resolve({ affectedRows: 1 });
   } };
@@ -40,6 +43,7 @@ function loadRoute(start, end, state, opts) {
     sendAuthResponse: (...args) => published.push({ auth: args }),
     logAction: (...args) => logs.push(args),
     notifyDeviceRoomConfig: (...args) => published.push({ notify: args }),
+    normalizeStoreName: value => typeof value === 'string' && value.trim() ? { name: value.trim() } : { error: '店铺名称不能为空' },
     deviceIdCache: new Map(), deviceScreenAt: new Map(), deviceAuxAt: new Map(), deviceFramesAt: new Map(), revReconcileAt: new Map(),
     console: { log() {} }
   };

@@ -7,7 +7,7 @@ const src = fs.readFileSync(path.join(__dirname, 'public/index.html'), 'utf8').r
 
 const start = src.indexOf('// 房间 tab 右上角在线小绿点');
 if (start < 0) throw new Error('未找到房间在线小绿点区块');
-const endMark = 'function sd(store)';
+const endMark = 'async function sd(store)';
 const end = src.indexOf(endMark, start);
 if (end < 0) throw new Error('未找到 sd() 边界');
 const block = src.slice(start, end);

@@ -1662,31 +1662,55 @@ async function cp2p(id) {
 // ==================== 设备管理 ====================
 
 // 【F-04b】 设备列表 // async function ld()
+var _ldSeq = 0;
 async function ld() {
+    var seq = (s._ldSeq || 0) + 1;
+    s._ldSeq = seq;
     try {
-        s.ds = asList(await apiGet('/api/devices'));
-        s.ms = asList(await apiGet('/api/materials'));
-    } catch (e) { console.error('ld() 读取失败:', e.message); }
-    // 房间工作台的「已映射素材」卡片要按 id 反查预设素材的名字/缩略图。
-    // 以前只有素材页会拉 s.pm，从客户管理进来的这一路它是空的（甚至没在 s 里登记，
-    // 直接 undefined）→ 映射明明存在（201 的 A/01 就挂着一条预设），界面却显示"无素材"，
-    // 运营看着就以为画面是设备自己缓存的。读不到就留空数组，但不能再当作"没有素材"。
-    try {
-        s.pm = asList(await apiGet('/api/preset/materials'));
-    } catch (e) { console.error('ld() 预设素材读取失败:', e.message); }
+        var devices = asList(await apiGet('/api/devices'));
+        var materials = asList(await apiGet('/api/materials'));
+        var presets = asList(await apiGet('/api/preset/materials'));
+        if (seq !== s._ldSeq || s.p !== 'devices') return;
+        s.ds = devices;
+        s.ms = materials;
+        s.pm = presets;
+    } catch (e) {
+        if (seq === s._ldSeq && s.p === 'devices') console.error('ld() 读取失败:', e.message);
+        return;
+    }
     // 客户列表以服务端为准（含房间/设备计数），不再合并 localStorage 历史数据
     await loadStores();
 }
 
 // 拉取客户列表：s.storeDetails 存对象数组（含计数），s.stores 存名称数组
+var _storesSeq = 0;
 async function loadStores() {
+    var seq = (s._storesSeq || 0) + 1;
+    s._storesSeq = seq;
     try {
         var list = asList(await apiGet('/api/stores'));
+        if (seq !== s._storesSeq) return;
         s.storeDetails = list;
         s.stores = list.map(function(x) { return x.name; });
         localStorage.setItem('xstores', JSON.stringify(s.stores));
-    } catch (e) { console.error('loadStores() 读取失败:', e.message); }
+    } catch (e) {
+        if (seq === s._storesSeq) console.error('loadStores() 读取失败:', e.message);
+        return;
+    }
+    var selectionChanged = false;
+    if (s.p === 'devices' && (!s.df || s.stores.indexOf(s.df) < 0)) {
+        s._roomSelectSeq = (s._roomSelectSeq || 0) + 1;
+        s._roomDetailSeq = (s._roomDetailSeq || 0) + 1;
+        s.df = s.stores[0] || '';
+        s.rf = '';
+        localStorage.setItem('xstore', s.df);
+        localStorage.setItem('xroom', '');
+        _clearRoomDrafts();
+        selectionChanged = true;
+    }
+    if (selectionChanged && s.df) await lr();
     rd();
+    return true;
 }
 
 // 预设素材
@@ -2003,20 +2027,30 @@ async function lr() {
 
 
 // 【F-06b】 选择房间渲染 // function sr(id)
+var _roomSelectSeq = 0;
+var _roomDetailSeq = 0;
+function _clearRoomDrafts() {
+    s._wpDraft = null;
+    _wpLearnReset();
+    s._psDraft = null;
+    s._logoDraft = null;
+    s._logoErr = '';
+    s._logoNote = '';
+    s._pad = null;
+    s._winBaseRev = '';
+    _padStopPoll();
+}
 async function sr(id) {
-    if (s.rf && s.rf !== id) {
+    var seq = (s._roomSelectSeq || 0) + 1;
+    s._roomSelectSeq = seq;
+    var changed = !!(s.rf && s.rf !== id);
+    if (changed) {
         // 两张总表的草稿都是按房间绑的，切走就没了；改动本身已由防抖自动保存（快照在改动那一刻取，
         // 所以即使写还在路上，也照样落在旧房间名下，不会丢）
         // 切房间：窗口数据按房间隔离，不能带上一房间的缓存进来；防抖里最后一次编辑先落回旧房间
         await _resetWinEditorState();
-        s._wpDraft = null;        // 墙板表草稿同样按房间隔离，重绘时按新房间的配置重建
-        _wpLearnReset();          // 等按键状态与倒计时也是这间房的：不换干净的话，旧房间的帧会顶在新房间的学习区里
-        s._psDraft = null;        // 播放设置表同理
-        s._logoDraft = null;      // LOGO 设置草稿同样按房间隔离
-        s._logoErr = '';
-        s._logoNote = '';
-        s._pad = null;            // PAD 面板状态同样按房间隔离（配对码/绑定状态不能串房）
-        _padStopPoll();
+        if (seq !== s._roomSelectSeq) return;
+        _clearRoomDrafts();
     }
     s.rf = id;
     localStorage.setItem('xroom', id);
@@ -2026,32 +2060,34 @@ async function sr(id) {
     // 先用缓存立即高亮反馈，详情回来后再刷新设备区
     rd();
     rmDevice();
-    fetch('/api/rooms/' + id).then(function(res){ return res.json(); }).then(function(room) {
-        if (!room || room.error) return;
+    var detailSeq = (s._roomDetailSeq || 0) + 1;
+    s._roomDetailSeq = detailSeq;
+    try {
+        var room = await apiGet('/api/rooms/' + encodeURIComponent(id));
+        if (seq !== s._roomSelectSeq || detailSeq !== s._roomDetailSeq || s.rf !== id || !room || room.error) return;
         // 更新 s.rooms 中的房间数据
         var idx = s.rooms.findIndex(function(r){ return r.id === id; });
         if (idx >= 0) { s.rooms[idx] = room; }
-        if (s.rf === id) { s._winBaseRev = room.config_rev; rmDevice(); }
-    });
+        s._winBaseRev = room.config_rev;
+        rmDevice();
+    } catch (e) {
+        if (seq === s._roomSelectSeq && s.rf === id) console.error('读取房间失败:', e.message);
+    }
 }
 
 // 【F-06c】 新建房间：必须先有店铺（s.df），POST /api/rooms 后自动选中新房间并刷新工作台
 function createRoom() {
     if (!s.df) { alert('请先选择或创建客户'); return; }
-    inputModal('新建房间（' + s.df + '）', '请输入房间号(例: 201)', '', function(n) {
+    var store = s.df;
+    inputModal('新建房间（' + store + '）', '请输入房间号(例: 201)', '', async function(n) {
         if (!n) return;
-        fetch('/api/rooms', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({store_name: s.df, name: n})
-        }).then(function(r) { return r.json().then(function(d) { return {ok: r.ok, d: d}; }); })
-        .then(function(ret) {
-            if (!ret.ok) { alert('创建房间失败: ' + (ret.d.error || '未知错误')); return; }
-            lr().then(function() {
-                var newRoom = s.rooms.find(function(r) { return r.name === n && r.store_name === s.df; });
-                if (newRoom) { s.rf = newRoom.id; localStorage.setItem('xroom', newRoom.id); rd(); rmDevice(); }
-            });
-        }).catch(function(err) { alert('创建房间失败: ' + err.message); });
+        try {
+            var created = await apiPost('/api/rooms', {store_name: store, name: n});
+            await loadStores();
+            if (s.df !== store) return;
+            await lr();
+            if (s.df === store && created && created.id) await sr(created.id);
+        } catch (e) { alert('创建房间失败: ' + e.message); }
     });
 }
 
@@ -2060,12 +2096,17 @@ function createRoom() {
 async function dr(e, id) {
     e.stopPropagation();
     if (!confirm('删除此房间?')) return;
-    // 判成功再清选中态：以前 DELETE 失败（设备表更新报错/网络断）也照样 s.rf='' + 重绘，
-    // 用户看到的效果是"房间没删掉，但我被踢出了工作台"
+    // 判成功再清选中态；删除非当前房间时不能把用户踢出工作台
     try { await apiCall('/api/rooms/' + encodeURIComponent(id), { method: 'DELETE' }); }
     catch (err) { alert('删除房间失败: ' + err.message); return; }
-    s.rf = '';
-    localStorage.removeItem('xroom');
+    if (s.rf === id) {
+        s._roomSelectSeq = (s._roomSelectSeq || 0) + 1;
+        s._roomDetailSeq = (s._roomDetailSeq || 0) + 1;
+        s.rf = '';
+        localStorage.removeItem('xroom');
+        _clearRoomDrafts();
+    }
+    s.rooms = (s.rooms || []).filter(function(r) { return r.id !== id; });
     await lr();
 }
 
@@ -7392,51 +7433,65 @@ function applyRoomDots() {
     }
 }
 
-function sd(store) {
-    if (s.df !== store) {
-        s.rooms = [];
-        s._roomOnline = {};
+async function sd(store) {
+    var seq = (s._roomSelectSeq || 0) + 1;
+    s._roomSelectSeq = seq;
+    s._roomDetailSeq = (s._roomDetailSeq || 0) + 1;
+    if (s.rf) {
+        await _resetWinEditorState();
+        if (seq !== s._roomSelectSeq) return;
     }
+    s.rooms = [];
+    s._roomOnline = {};
+    s.rf = '';
+    _clearRoomDrafts();
     s.df = store;
     localStorage.setItem('xstore', store);
-    s.rf = '';
+    localStorage.setItem('xroom', '');
     rd();
     lr();
 }
 
 function as() {
-    inputModal('新建客户', '输入客户/店铺名称', '', function(n) {
+    var selectedStore = s.df;
+    inputModal('新建客户', '输入客户/店铺名称', '', async function(n) {
         if (!n) return;
-        fetch('/api/stores', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({name: n})
-        }).then(function(r) { return r.json().then(function(d) { return {ok: r.ok, d: d}; }); })
-        .then(function(ret) {
-            if (!ret.ok) { alert('创建失败: ' + (ret.d.error || '未知错误')); return; }
-            if (ret.d.existed) alert('店铺已存在，已选中');
-            loadStores().then(function() { sd(n); });
-        }).catch(function(err) { alert('创建失败: ' + err.message); });
+        try {
+            var created = await apiPost('/api/stores', {name: n});
+            if (created.existed) alert('店铺已存在，已选中');
+            await loadStores();
+            if (s.df !== selectedStore) return;
+            await sd(created.name);
+        } catch (err) { alert('创建失败: ' + err.message); }
     });
 }
 
-function ds(e, store) {
+async function ds(e, store) {
     e.stopPropagation();
     if (!confirm('删除店铺 ' + store + '?')) return;
-    fetch('/api/stores/' + encodeURIComponent(store), {method: 'DELETE'})
-    .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, d: d}; }); })
-    .then(function(ret) {
-        if (!ret.ok) { alert(ret.d.error || '删除失败'); return; }
-        loadStores().then(function() {
-            if (s.df === store) {
-                s.df = s.stores[0] || '';
-                localStorage.setItem('xstore', s.df);
-                s.rf = '';
-                lr();
-            }
-            rmDevice();
-        });
-    }).catch(function(err) { alert('删除失败: ' + err.message); });
+    try { await apiCall('/api/stores/' + encodeURIComponent(store), {method: 'DELETE'}); }
+    catch (err) { alert('删除失败: ' + err.message); return; }
+    var wasCurrent = s.df === store;
+    s.stores = (s.stores || []).filter(function(name) { return name !== store; });
+    s.storeDetails = (s.storeDetails || []).filter(function(item) { return item.name !== store; });
+    if (wasCurrent) {
+        s._roomSelectSeq = (s._roomSelectSeq || 0) + 1;
+        s._roomDetailSeq = (s._roomDetailSeq || 0) + 1;
+        s.df = s.stores[0] || '';
+        s.rf = '';
+        s.rooms = [];
+        s._roomOnline = {};
+        localStorage.setItem('xstore', s.df);
+        localStorage.setItem('xroom', '');
+        _clearRoomDrafts();
+    }
+    rd();
+    var refreshed = await loadStores();
+    if (refreshed === false) alert('客户已删除，但列表刷新失败；当前显示已先本地更新');
+    if (wasCurrent) {
+        if (s.df) await lr();
+        else rmDevice();
+    } else rmDevice();
 }
 
 // 【F-07】 推送弹窗 // async function showPushDialog()
@@ -7496,10 +7551,9 @@ async function loadPushRooms() {
     var seq = ++_pushRoomsSeq;
     if (!store) { div.innerHTML = '<p>请先选择店铺</p>'; return; }
     try {
-        var r = await fetch('/api/rooms?store=' + encodeURIComponent(store));
-        var rooms = await r.json();
+        var rooms = await apiGet('/api/rooms?store=' + encodeURIComponent(store));
         if (!_pushRoomsCurrent(seq, store, div)) return;
-        if (!r.ok || !Array.isArray(rooms)) { div.innerHTML = '<p>加载房间失败：' + esc((rooms && rooms.error) || ('HTTP ' + r.status)) + '</p>'; return; }
+        if (!Array.isArray(rooms)) { div.innerHTML = '<p>加载房间失败：' + esc((rooms && rooms.error) || '未知错误') + '</p>'; return; }
         if (rooms.length === 0) { div.innerHTML = '<p>该店铺暂无房间，请先创建房间</p>'; return; }
         // 只存弹窗自己的副本：以前这里写 s.rooms，等于把"全局房间列表"换成了"本店铺房间列表"，
         // 弹窗还开着时任何读 s.rooms 的代码（工作台/设备列表回写）都会找不到别的房间
@@ -7688,32 +7742,35 @@ function pickRoomsModal(title, rooms, noteHtml, okText, cb) {
 // 重命名店铺（右键）
 function rs(e, oldName) {
     e.preventDefault();
-    inputModal('重命名客户', '输入新名称（名下房间与设备将一并迁移）', oldName, function(newName) {
+    inputModal('重命名客户', '输入新名称（名下房间与设备将一并迁移）', oldName, async function(newName) {
         if (!newName || newName === oldName) return;
-        fetch('/api/stores/' + encodeURIComponent(oldName), {
-            method: 'PUT',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({newName: newName})
-        }).then(function(r) { return r.json().then(function(d) { return {ok: r.ok, d: d}; }); })
-        .then(function(ret) {
-            if (!ret.ok) { alert(ret.d.error || '重命名失败'); return; }
-            if (s.df === oldName) { s.df = newName; localStorage.setItem('xstore', newName); }
-            loadStores().then(function() { if (s.rf) rmDevice(); });
-        }).catch(function(err) { alert('重命名失败: ' + err.message); });
+        try {
+            var updated = await apiCall('/api/stores/' + encodeURIComponent(oldName), {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({newName: newName})
+            });
+            if (s.df === oldName) {
+                s.df = updated.newName;
+                localStorage.setItem('xstore', updated.newName);
+            }
+            await loadStores();
+            if (s.df === updated.newName) { lr(); rmDevice(); }
+        } catch (err) { alert('重命名失败: ' + err.message); }
     });
 }
 
 // 重命名房间（右键）
 function rr(e, id, oldName) {
     e.preventDefault();
-    inputModal('重命名房间', '输入新房间名', oldName, function(newName) {
+    inputModal('重命名房间', '输入新房间名', oldName, async function(newName) {
         if (!newName || newName === oldName) return;
-        fetch('/api/rooms/' + id, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: newName})})
-        .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, d: d}; }); })
-        .then(function(ret) {
-            if (!ret.ok) { alert(ret.d.error || '重命名失败'); return; }
+        try {
+            await apiCall('/api/rooms/' + encodeURIComponent(id), {
+                method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: newName})
+            });
             lr();
-        }).catch(function(err) { alert('重命名失败: ' + err.message); });
+        } catch (err) { alert('重命名失败: ' + err.message); }
     });
 }
 

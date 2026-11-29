@@ -46,9 +46,10 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   {
     const s = { df: 'A', rooms: [{ id: 'old' }], rf: 'old', _roomOnline: { old: true } };
     let fetched = '';
-    const env = { s, localStorage: { setItem() {} }, rd() {}, lr() { fetched = s.df; } };
-    const api = funcs(env, between(html, 'function sd(store)', 'function as()'), '{sd: sd}');
-    api.sd('B');
+    const env = { s, localStorage: { setItem() {} }, rd() {}, lr() { fetched = s.df; },
+      _resetWinEditorState: async () => {}, _clearRoomDrafts() {} };
+    const api = funcs(env, between(html, 'async function sd(store)', 'function as()'), '{sd: sd}');
+    await api.sd('B');
     eq('切店立即清空房间与选中项', [s.rooms, s.rf, s._roomOnline], [[], '', {}]);
     eq('切店后只加载新店', fetched, 'B');
   }
@@ -84,20 +85,20 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     const select = { value: 'A' }, div = { innerHTML: '' }, modal = { classList: { contains: () => true } };
     const pending = new Map();
     const env = { document: { getElementById: id => id === 'pushStore' ? select : id === 'pushRoomsDiv' ? div : modal },
-      fetch: url => { const d = deferred(); pending.set(url.split('store=')[1], d); return d.promise; },
+      apiGet: url => { const d = deferred(); pending.set(url.split('store=')[1], d); return d.promise; },
       esc: String, escA: String, console };
     const api = funcs(env, between(html, 'var _pushRoomsSeq = 0;', 'var _pushRooms = [];'), '{loadPushRooms: loadPushRooms}');
     const a = api.loadPushRooms();
     select.value = 'B';
     const b = api.loadPushRooms();
-    pending.get('B').resolve({ ok: true, json: async () => [{ id: 'b1', name: 'B房' }] });
+    pending.get('B').resolve([{ id: 'b1', name: 'B房' }]);
     await b;
-    pending.get('A').resolve({ ok: true, json: async () => [{ id: 'a1', name: 'A房' }] });
+    pending.get('A').resolve([{ id: 'a1', name: 'A房' }]);
     await a;
     eq('推送弹窗旧店响应不能覆盖新房', div.innerHTML.includes('B房') && !div.innerHTML.includes('A房'), true);
     modal.classList.contains = () => false;
     const c = api.loadPushRooms();
-    pending.get('B').resolve({ ok: true, json: async () => [{ id: 'b2', name: '关闭后' }] });
+    pending.get('B').resolve([{ id: 'b2', name: '关闭后' }]);
     await c;
     eq('弹窗关闭后不渲染迟到响应', div.innerHTML.includes('关闭后'), false);
   }

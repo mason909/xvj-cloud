@@ -1628,6 +1628,7 @@ const PAD_KEY_RE = /^[A-Za-z0-9:._-]{8,64}$/;
 const PAD_CODE_RE = /^[A-F0-9]{8}$/;
 const PAD_TOKEN_RE = /^[A-Fa-f0-9]{32,128}$/;
 const padPairCodes = new Map();               // room_id → { hash, exp }
+const padPairTails = new Map();               // room_id → 配对码生成队列，保证响应顺序与 Map 写入一致
 const padBindFails = new Map();               // 来源 IP → { n, at }
 
 function sha256Hex(v) {
@@ -1727,52 +1728,52 @@ app.post('/api/pad/bind', (req, res) => {
   if (!PAD_CODE_RE.test(code)) { padBindFail(src, now); return res.status(400).json({ error: '配对码格式不对（8 位十六进制）' }); }
   if (!padKey) { padBindFail(src, now); return res.status(400).json({ error: 'pad_key 不合法（8~64 位字母数字与 : . _ -）' }); }
   var name = normalizePadName(req.body && req.body.name);
-  var roomId = padFindPairRoom(padCodeHash(code), now);
+  var codeHash = padCodeHash(code);
+  var roomId = padFindPairRoom(codeHash, now);
   if (!roomId) { padBindFail(src, now); return res.status(400).json({ error: '配对码无效或已过期，请在房间工作台重新生成' }); }
+  var pair = padPairCodes.get(roomId);
 
-  db.query('SELECT p.id, p.name, p.room_id, r.name AS room_name FROM room_pads p LEFT JOIN rooms r ON r.id = p.room_id WHERE p.pad_key = ? LIMIT 1',
-    [padKey], function (errKey, keyRows) {
-      if (errKey) return res.status(500).json({ error: errKey.message });
-      if (keyRows && keyRows.length && keyRows[0].id) {
-        var other = keyRows[0].room_id === roomId ? '本房间' : ('房间「' + (keyRows[0].room_name || keyRows[0].room_id) + '」');
-        padBindFail(src, now);
-        return res.status(409).json({ error: '这台 PAD 已绑定到' + other + '，请先解绑', code: 'PAD_KEY_TAKEN' });
-      }
-      db.query('SELECT p.id FROM room_pads p WHERE p.room_id = ? LIMIT 1', [roomId], function (errRoom, padRows) {
-        if (errRoom) return res.status(500).json({ error: errRoom.message });
-        if (padRows && padRows.length) {
-          padBindFail(src, now);
-          return res.status(409).json({ error: '该房间已绑定 PAD，请先在工作台解绑', code: 'PAD_ROOM_TAKEN' });
-        }
-        db.query('SELECT id, name, store_name FROM rooms WHERE id = ? LIMIT 1', [roomId], function (errR, roomRows) {
-          if (errR) return res.status(500).json({ error: errR.message });
-          if (!roomRows || !roomRows.length) return res.status(404).json({ error: '房间不存在' });
-          padRoomDevice(roomId, function (errD, dev) {
-            if (errD) return res.status(500).json({ error: errD.message });
-            var token = crypto.randomBytes(24).toString('hex');
-            var padId = 'pad_' + now + '_' + crypto.randomBytes(3).toString('hex');
-            db.query('INSERT INTO room_pads (id, room_id, device_id, name, pad_key, token_hash, bound_at, last_seen, last_ip) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW(), ?)',
-              [padId, roomId, dev ? dev.id : null, name, padKey, padTokenHash(token), src], function (errI) {
-                if (errI) {
-                  if (errI.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '房间或这台 PAD 刚刚已被占用，请重试', code: 'PAD_ROOM_TAKEN' });
-                  return res.status(500).json({ error: errI.message });
-                }
-                padPairCodes.delete(roomId);      // 一次有效：绑定成功即作废，重放同一码换不到第二个 token
-                padBindFails.delete(src);
-                logAction('bind', 'pad', { room_id: roomId, pad_id: padId, pad_name: name, device_id: dev ? dev.id : null, ip: src });
-                res.json({
-                  success: true,
-                  token: token,
-                  pad: { id: padId, name: name },
-                  room: { id: roomRows[0].id, name: roomRows[0].name, store_name: roomRows[0].store_name },
-                  device: padDeviceBrief(dev),
-                  server_time: new Date(now).toISOString()
-                });
-              });
-          });
-        });
-      });
+  withTransaction(async conn => {
+    const roomRows = await queryConnection(conn, 'SELECT id, name, store_name FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
+    if (!roomRows.length) return { status: 404, error: '房间不存在' };
+    if (padPairCodes.get(roomId) !== pair || !pair || pair.hash !== codeHash || pair.exp <= Date.now()) {
+      return { status: 409, error: '配对码已失效，请在工作台重新生成', code: 'PAD_CODE_STALE' };
+    }
+    const padRows = await queryConnection(conn, 'SELECT id FROM room_pads WHERE room_id = ? FOR UPDATE', [roomId]);
+    if (padRows.length) return { status: 409, error: '该房间已绑定 PAD，请先在工作台解绑', code: 'PAD_ROOM_TAKEN' };
+    const keyRows = await queryConnection(conn, 'SELECT id, room_id FROM room_pads WHERE pad_key = ?', [padKey]);
+    if (keyRows.length) {
+      const other = keyRows[0].room_id === roomId ? '本房间' : ('房间「' + keyRows[0].room_id + '」');
+      return { status: 409, error: '这台 PAD 已绑定到' + other + '，请先解绑', code: 'PAD_KEY_TAKEN' };
+    }
+    const devs = await queryConnection(conn,
+      "SELECT id, name, status FROM devices WHERE room_id = ? AND authorized = 1 ORDER BY (status = 'online') DESC, online_time DESC LIMIT 1", [roomId]);
+    const dev = devs && devs[0] || null;
+    var token = crypto.randomBytes(24).toString('hex');
+    var padId = 'pad_' + now + '_' + crypto.randomBytes(3).toString('hex');
+    await queryConnection(conn,
+      'INSERT INTO room_pads (id, room_id, device_id, name, pad_key, token_hash, bound_at, last_seen, last_ip) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW(), ?)',
+      [padId, roomId, dev ? dev.id : null, name, padKey, padTokenHash(token), src]);
+    return { success: true, token, pad: { id: padId, name }, room: roomRows[0], device: padDeviceBrief(dev), pair, server_time: new Date(now).toISOString() };
+  }, (err, result) => {
+    if (err && err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '房间或这台 PAD 刚刚已被占用，请重试', code: 'PAD_ROOM_TAKEN' });
+    if (err) return res.status(500).json({ error: err.message });
+    if (result.error) {
+      if (result.code === 'PAD_KEY_TAKEN' || result.code === 'PAD_ROOM_TAKEN') padBindFail(src, now);
+      return res.status(result.status).json({ error: result.error, code: result.code });
+    }
+    if (padPairCodes.get(roomId) === result.pair) padPairCodes.delete(roomId);
+    padBindFails.delete(src);
+    logAction('bind', 'pad', {
+      room_id: roomId, pad_id: result.pad.id, pad_name: name,
+      device_id: result.device ? result.device.id : null, ip: src
     });
+    res.json({
+      success: true, token: result.token, pad: result.pad,
+      room: { id: result.room.id, name: result.room.name, store_name: result.room.store_name },
+      device: result.device, server_time: result.server_time
+    });
+  });
 });
 
 // PAD 报到：只认 token。每次心跳刷新 last_seen 并重新解析本房执行器（盒子换代/解绑会自动跟着变）。
@@ -3263,32 +3264,42 @@ app.post('/api/devices/:id/authorize', (req, res) => {
   const deviceId = req.params.id;
   // Express 已经把 query/body 解过一道码，这里再 decode 会把名字里的 % 当转义开头：
   // 「50%店」→ URIError → 500，这家店永远改不了状态。
-  const store = req.query.store || req.body.store || '默认店';
+  const storeInput = req.query.store || req.body.store || '';
   const roomId = req.query.room_id || req.body.room_id || null;
 
-  // 先查设备，用DB中的id字段作为MQTT topic ID（APK订阅用的是这个）
-  // 与 deauthorize/block 对齐：不存在直接 404。以前这里对不存在的 id 也回 success，
-  // 还往 xvj/auth/response 广播一发 nobody 的授权 —— 界面显示"已授权"，其实一台都没动
+  // 与删房/店铺改名统一锁顺序：先房间，再设备。房间存在时以房间所属客户为准，
+  // 避免界面传错 store 时把设备挂到另一家客户名下。
   withTransaction(async conn => {
+    let room = null;
+    if (roomId) {
+      const rooms = await queryConnection(conn, 'SELECT id, store_name FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
+      if (!rooms.length) return { status: 400, error: '绑定房间不存在' };
+      room = rooms[0];
+      if (storeInput) {
+        const normalized = normalizeStoreName(storeInput);
+        if (normalized.error) return { status: 400, error: normalized.error };
+        if (normalized.name !== room.store_name) return { status: 400, error: '设备所属客户与房间所属客户不一致' };
+      }
+    }
+    const normalizedStore = normalizeStoreName(room ? room.store_name : (storeInput || '默认店'));
+    if (normalizedStore.error) return { status: 400, error: normalizedStore.error };
+    const effectiveStore = normalizedStore.name;
+    if (!room) await queryConnection(conn, 'INSERT INTO stores (name) VALUES (?) ON DUPLICATE KEY UPDATE name=name', [effectiveStore]);
     const rows = await queryConnection(conn, 'SELECT id, status FROM devices WHERE id = ? FOR UPDATE', [deviceId]);
     if (!rows.length) return { status: 404, error: '设备不存在' };
     if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能重新授权' };
-    if (roomId) {
-      const rooms = await queryConnection(conn, 'SELECT id FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
-      if (!rooms.length) return { status: 400, error: '绑定房间不存在' };
-    }
     const mqttId = rows[0].id;
     await queryConnection(conn,
       "UPDATE devices SET authorized = 1, status = IF(status = 'online', 'online', 'offline'), store = ?, room_id = ? WHERE id = ?",
-      [store, roomId, mqttId]);
-    return { success: true, mqttId: mqttId };
+      [effectiveStore, roomId, mqttId]);
+    return { success: true, mqttId, store: effectiveStore };
   }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
     if (result.error) return res.status(result.status).json({ error: result.error });
-    console.log('授权到店铺:', deviceId, '->', store, '房间:', roomId);
+    console.log('授权到店铺:', deviceId, '->', result.store, '房间:', roomId);
     sendAuthResponse(result.mqttId, true, '已授权', roomId || '');
-    logAction('authorize', 'device', { device_id: result.mqttId, store, room_id: roomId });
-    res.json({ success: true, message: '设备已授权到: ' + store + (roomId ? '，房间: ' + roomId : '') });
+    logAction('authorize', 'device', { device_id: result.mqttId, store: result.store, room_id: roomId });
+    res.json({ success: true, message: '设备已授权到: ' + result.store + (roomId ? '，房间: ' + roomId : '') });
   });
 });
 
@@ -4348,6 +4359,18 @@ app.get('/api/device_logs', requireAuth, (req, res) => {
 });
 
 // 【S-11a】 店铺列表（含房间/设备计数；设备数按 设备→房间→店铺 链路 JOIN，不依赖 devices.store 冗余字段）
+function normalizeStoreName(value) {
+  if (typeof value !== 'string' || !value.trim()) return { error: '店铺名称不能为空' };
+  const name = value.trim();
+  if (name.length > 100) return { error: '店铺名称不能超过 100 个字符' };
+  return { name };
+}
+function normalizeRoomName(value) {
+  if (typeof value !== 'string' || !value.trim()) return { error: '房间名称不能为空' };
+  const name = value.trim();
+  if (name.length > 50) return { error: '房间名称不能超过 50 个字符' };
+  return { name };
+}
 app.get('/api/stores', (req, res) => {
   db.query(`
     SELECT s.name,
@@ -4364,62 +4387,67 @@ app.get('/api/stores', (req, res) => {
 
 // 【S-11b】 创建店铺（重名幂等，existed=true 表示已存在未新建）
 app.post('/api/stores', (req, res) => {
-  const { name } = req.body;
-  if (!name || !name.trim()) return res.status(400).json({ error: '店铺名称不能为空' });
-  const n = name.trim();
-  db.query('SELECT id FROM stores WHERE name = ?', [n], (err, rows) => {
+  const normalized = normalizeStoreName(req.body && req.body.name);
+  if (normalized.error) return res.status(400).json({ error: normalized.error });
+  const n = normalized.name;
+  db.query('INSERT INTO stores (name) VALUES (?)', [n], (err) => {
+    if (err && err.code === 'ER_DUP_ENTRY') return res.json({ success: true, name: n, existed: true });
     if (err) return res.status(500).json({ error: err.message });
-    if (rows && rows.length > 0) return res.json({ success: true, name: n, existed: true });
-    db.query('INSERT INTO stores (name) VALUES (?)', [n], (err2) => {
-      if (err2) return res.status(500).json({ error: err2.message });
-      logAction('create', 'store', { name: n });
-      res.json({ success: true, name: n, existed: false });
-    });
+    logAction('create', 'store', { name: n });
+    res.json({ success: true, name: n, existed: false });
   });
 });
 
-// 【S-11c】 店铺重命名（级联同步 rooms.store_name 与 devices.store，防止产生孤儿房间）
+// 【S-11c】 店铺重命名（客户、房间、设备同事务迁移；锁顺序固定为店铺→房间→设备）
 app.put('/api/stores/:name', (req, res) => {
-  // params 已由 Express 解过码，再 decode 一次会把名字里的 % 当转义开头：
-  // 「50%店」→ URIError → 500（永远改不了名）；'100%25' 二次解成 '100%'，还可能撞上另一家真店铺
   const oldName = req.params.name;
-  const { newName } = req.body;
-  if (!newName || !newName.trim()) return res.status(400).json({ error: '新名称不能为空' });
-  const target = newName.trim();
-  if (oldName === target) return res.json({ success: true, rooms_updated: 0 });
-  db.query('SELECT id FROM stores WHERE name = ?', [target], (err, rows) => {
+  const normalized = normalizeStoreName(req.body && req.body.newName);
+  if (normalized.error) return res.status(400).json({ error: normalized.error });
+  const target = normalized.name;
+  if (oldName === target) return res.json({ success: true, newName: target, rooms_updated: 0 });
+  withTransaction(async conn => {
+    const stores = await queryConnection(conn,
+      'SELECT id, name FROM stores WHERE name IN (?, ?) ORDER BY name FOR UPDATE', [oldName, target]);
+    if (!stores.some(row => row.name === oldName)) return { status: 404, error: '店铺不存在' };
+    if (stores.some(row => row.name === target)) return { status: 409, error: '店铺名称已存在' };
+    const rooms = await queryConnection(conn,
+      'SELECT id, store_name FROM rooms WHERE store_name IN (?, ?) ORDER BY store_name, name FOR UPDATE', [oldName, target]);
+    if (rooms.some(row => row.store_name === target)) {
+      return { status: 409, error: '已存在归属于「' + target + '」的房间，无法重命名到该名称' };
+    }
+    await queryConnection(conn, 'UPDATE rooms SET store_name = ? WHERE store_name = ?', [target, oldName]);
+    await queryConnection(conn, 'UPDATE stores SET name = ? WHERE name = ?', [target, oldName]);
+    await queryConnection(conn, 'UPDATE devices SET store = ? WHERE store = ?', [target, oldName]);
+    return { success: true, newName: target, rooms_updated: rooms.length };
+  }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
-    if (rows.length > 0) return res.status(409).json({ error: '店铺名称已存在' });
-    // 存在 store_name 已是目标名的房间时，改名会触发 rooms(store_name,name) 唯一键冲突，提前拦截
-    db.query('SELECT id FROM rooms WHERE store_name = ? LIMIT 1', [target], (errR, rowsR) => {
-      if (errR) return res.status(500).json({ error: errR.message });
-      if (rowsR && rowsR.length > 0) return res.status(409).json({ error: '已存在归属于「' + target + '」的房间，无法重命名到该名称' });
-      db.query('UPDATE rooms SET store_name = ? WHERE store_name = ?', [target, oldName], (err1, r1) => {
-        if (err1) return res.status(500).json({ error: err1.message });
-        db.query('UPDATE stores SET name = ? WHERE name = ?', [target, oldName], (err2) => {
-          if (err2) return res.status(500).json({ error: err2.message });
-          db.query('UPDATE devices SET store = ? WHERE store = ?', [target, oldName], (err3) => {
-            if (err3) return res.status(500).json({ error: err3.message });
-            logAction('rename', 'store', { oldName, newName: target });
-            res.json({ success: true, newName: target, rooms_updated: r1.affectedRows });
-          });
-        });
-      });
-    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    logAction('rename', 'store', { oldName, newName: target });
+    res.json(result);
   });
 });
 
-// 【S-11d】 删除店铺（名下还有房间时拒绝，防止产生孤儿房间）
+// 【S-11d】 删除店铺（锁住客户后再查房间，避免与建房并发留下孤儿房间）
 app.delete('/api/stores/:name', (req, res) => {
-  const storeName = req.params.name;  // 同 S-11c：params 已由 Express 解码，二次 decode 会把含 % 的店名变 500
-  db.query('SELECT COUNT(*) AS c FROM rooms WHERE store_name = ?', [storeName], (err, rows) => {
+  const storeName = req.params.name;
+  withTransaction(async conn => {
+    const stores = await queryConnection(conn, 'SELECT id FROM stores WHERE name = ? FOR UPDATE', [storeName]);
+    if (!stores.length) return { status: 404, error: '店铺不存在' };
+    const rooms = await queryConnection(conn, 'SELECT id FROM rooms WHERE store_name = ? FOR UPDATE', [storeName]);
+    if (rooms.length) {
+      return { status: 409, error: '该客户下还有 ' + rooms.length + ' 个房间，请先在设备管理页删除这些房间（房间不支持跨客户移动）' };
+    }
+    const devices = await queryConnection(conn,
+      "SELECT id FROM devices WHERE store = ? AND authorized = 1 FOR UPDATE", [storeName]);
+    if (devices.length) return { status: 409, error: '该客户下仍有已授权设备，请先废止或改绑后再删除' };
+    await queryConnection(conn, 'UPDATE devices SET store = \'\' WHERE store = ?', [storeName]);
+    await queryConnection(conn, 'DELETE FROM stores WHERE name = ?', [storeName]);
+    return { success: true };
+  }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
-    if (rows[0].c > 0) return res.status(409).json({ error: '该客户下还有 ' + rows[0].c + ' 个房间，请先在设备管理页删除这些房间（房间不支持跨客户移动）' });
-    db.query('DELETE FROM stores WHERE name = ?', [storeName], (err2) => {
-      if (err2) return res.status(500).json({ error: err2.message });
-      logAction('delete', 'store', { name: storeName });
-      res.json({ success: true });
-    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    logAction('delete', 'store', { name: storeName });
+    res.json(result);
   });
 });
 
@@ -4486,39 +4514,48 @@ app.get('/api/rooms/:id', (req, res) => {
   });
 });
 
-// 【S-04h】 创建房间（插入 rooms 表；客户名自动落库，防孤儿房间）
+// 【S-04h】 创建房间（客户与房间同事务；随机后缀避免同毫秒并发建房撞主键）
 app.post('/api/rooms', (req, res) => {
-  const { store_name, name, config } = req.body;
-  if (!store_name || !name) return res.status(400).json({error:'store_name and name required'});
+  const body = req.body || {};
+  const normalizedStore = normalizeStoreName(body.store_name);
+  if (normalizedStore.error) return res.status(400).json({ error: normalizedStore.error });
+  const normalizedRoom = normalizeRoomName(body.name);
+  if (normalizedRoom.error) return res.status(400).json({ error: normalizedRoom.error });
+  const store_name = normalizedStore.name;
+  const name = normalizedRoom.name;
   // config 与 PUT /rooms/:id 走同一个净化入口（prepareRoomConfig）：字符串或对象都收，
   // 但一定要落成合法 JSON 文本 —— 直接把对象塞进字符串列得到的是 "[object Object]"，
   // 房间一出生就带着一份解析不了的配置。墙板绑定/总闸也在这里同口径校验，
   // 否则脏值入库后 PUT 继承它再撞校验，这间房从创建那一刻起就存不进任何配置。
   var cfgStr = '{}';
-  if (config !== undefined) {
-    var prep = prepareRoomConfig(config, null);
+  if (body.config !== undefined) {
+    var prep = prepareRoomConfig(body.config, null);
     if (prep.error) return res.status(400).json({ error: prep.error });
     cfgStr = JSON.stringify(prep.cfg);
   }
-  const id = 'room_' + Date.now();
-  db.query('INSERT INTO stores (name) VALUES (?) ON DUPLICATE KEY UPDATE name=name', [store_name], (errStore) => {
-    if (errStore) return res.status(500).json({error:errStore.message});
-    db.query('INSERT INTO rooms (id, store_name, name, folder_mappings, config) VALUES (?, ?, ?, ?, ?)',
-      [id, store_name, name, '{}', cfgStr], (err, result) => {
-      if (err) {
-        if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({error:'该客户下已存在同名房间'});
-        return res.status(500).json({error:err.message});
-      }
-      logAction('create', 'room', { id, store_name, name });
-      res.json({success:true, id});
-    });
+  const id = 'room_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
+  withTransaction(async conn => {
+    await queryConnection(conn, 'INSERT INTO stores (name) VALUES (?) ON DUPLICATE KEY UPDATE name=name', [store_name]);
+    await queryConnection(conn, 'SELECT id FROM stores WHERE name = ? FOR UPDATE', [store_name]);
+    await queryConnection(conn,
+      'INSERT INTO rooms (id, store_name, name, folder_mappings, config) VALUES (?, ?, ?, ?, ?)',
+      [id, store_name, name, '{}', cfgStr]);
+    return { success: true, id, name, store_name };
+  }, (err, result) => {
+    if (err && err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
+    if (err) return res.status(500).json({ error: err.message });
+    logAction('create', 'room', { id, store_name, name });
+    res.json(result);
   });
 });
 
 // 【S-04i】 更新房间（PUT /api/rooms/:id，支持 scenes 合并保护）
 app.put('/api/rooms/:id', (req, res) => {
-  const { name, config, baseRev } = req.body;
+  const { name, config, baseRev } = req.body || {};
   const id = req.params.id;
+  const normalizedName = name === undefined ? null : normalizeRoomName(name);
+  if (normalizedName && normalizedName.error) return res.status(400).json({ error: normalizedName.error });
+  const requestedName = name === undefined ? undefined : normalizedName.name;
   var updates = [];
   var values = [];
 
@@ -4534,7 +4571,7 @@ app.put('/api/rooms/:id', (req, res) => {
       }
       var existingConfig = parseRoomConfig(rowsDb[0].config);
       var roomName = rowsDb[0].name;
-      var targetName = (name !== undefined && name !== roomName) ? name : null;
+      var targetName = (requestedName !== undefined && requestedName !== roomName) ? requestedName : null;
 
       // config 允许字符串（前端就是这么发的）或对象；解析、scenes 脏键过滤、顶层继承、逐幕合并和
       // 墙板字段的校验都在 prepareRoomConfig —— 与 POST /rooms 同一个入口，两边口径不会漂。
@@ -4555,7 +4592,7 @@ app.put('/api/rooms/:id', (req, res) => {
           if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
           return res.status(500).json({ error: err.message });
         }
-        if (baseRev && (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config)))) {
+        if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config))) {
           return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试' });
         }
         logAction('update', 'room', { id, name: targetName || roomName });
@@ -4567,17 +4604,21 @@ app.put('/api/rooms/:id', (req, res) => {
     return;
   }
 
-  if (name !== undefined) { updates.push('name=?'); values.push(name); }
+  if (name !== undefined) { updates.push('name=?'); values.push(requestedName); }
   if (updates.length === 0) return res.json({success: true});
 
-  values.push(id);
-  db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?', values, (err) => {
-    if (err) {
-      if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
-      return res.status(500).json({error: err.message});
-    }
-    logAction('update', 'room', { id, name });
-    res.json({success: true});
+  withTransaction(async conn => {
+    const rooms = await queryConnection(conn, 'SELECT name FROM rooms WHERE id = ? FOR UPDATE', [id]);
+    if (!rooms.length) return { status: 404, error: '房间不存在' };
+    if (rooms[0].name === requestedName) return { success: true, name: requestedName };
+    await queryConnection(conn, 'UPDATE rooms SET name = ? WHERE id = ?', [requestedName, id]);
+    return { success: true, name: requestedName };
+  }, (err, result) => {
+    if (err && err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
+    if (err) return res.status(500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    logAction('update', 'room', { id, name: requestedName });
+    res.json(result);
   });
 });
 // 【S-04b】 更新房间窗口配置（快捷接口，按幕保存）
@@ -4669,36 +4710,27 @@ app.put('/api/rooms/:id/windows', (req, res) => {
   });
 });
 
-// 【S-04j】 删除房间（DELETE rooms 表记录）
+// 【S-04j】 删除房间（房间→设备→PAD 同事务；提交成功后才通知设备停播）
 app.delete('/api/rooms/:id', (req, res) => {
   const id = req.params.id;
-  db.query('SELECT name, store_name FROM rooms WHERE id = ?', [id], (err, rows) => {
-    if (err) return res.status(500).json({error: err.message});
-    const room = rows[0];
-    // 解绑前通知房间内设备停止播放（设备只认 fingerprint，缺省回退设备 id，与 push-update 一致）
-    // action:'stop' 在 APK 侧 = stopPlayback + releaseAllWindows（168 起），多窗口画面会真黑下去；
-    //   更早的在网设备（≤167）只停单播放器，删房间后画面仍在播 —— 见 MainActivity.kt handleCommand。
-    // 另外这里 publish 完就继续删行了，没有等设备的 status 回执 —— 通知是"尽力而为"。
-    db.query('SELECT id, fingerprint FROM devices WHERE room_id = ?', [id], (errD, devs) => {
-      if (errD) return res.status(500).json({error: errD.message});
-      var bound = devs || [];
-      bound.forEach(d => {
-        publishToDeviceCommand(d, { action: 'stop' });
-      });
-      db.query('UPDATE devices SET room_id = NULL WHERE room_id = ?', [id], (errU) => {
-        if (errU) return res.status(500).json({error: errU.message});
-        // 房间没了，PAD 绑定与未用的配对码一并作废（PAD 下次心跳会收到 PAD_REVOKED）
-        padPairCodes.delete(id);
-        db.query('DELETE FROM room_pads WHERE room_id = ?', [id], (errP) => {
-          if (errP) return res.status(500).json({error: errP.message});
-          db.query('DELETE FROM rooms WHERE id = ?', [id], (err2) => {
-            if (err2) return res.status(500).json({error: err2.message});
-            logAction('delete', 'room', { id, name: room ? room.name : null, store_name: room ? room.store_name : null, devices_unbound: bound.length });
-            res.json({success:true, devices_unbound: bound.length});
-          });
-        });
-      });
+  withTransaction(async conn => {
+    const rooms = await queryConnection(conn, 'SELECT name, store_name FROM rooms WHERE id = ? FOR UPDATE', [id]);
+    if (!rooms.length) return { status: 404, error: '房间不存在' };
+    const room = rooms[0];
+    const devs = await queryConnection(conn, 'SELECT id, fingerprint FROM devices WHERE room_id = ? FOR UPDATE', [id]);
+    await queryConnection(conn, 'UPDATE devices SET room_id = NULL WHERE room_id = ?', [id]);
+    await queryConnection(conn, 'DELETE FROM room_pads WHERE room_id = ?', [id]);
+    await queryConnection(conn, 'DELETE FROM rooms WHERE id = ?', [id]);
+    return { success: true, name: room.name, store_name: room.store_name, bound: devs || [] };
+  }, (err, result) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    padPairCodes.delete(id);
+    result.bound.forEach(d => publishToDeviceCommand(d, { action: 'stop' }));
+    logAction('delete', 'room', {
+      id, name: result.name, store_name: result.store_name, devices_unbound: result.bound.length
     });
+    res.json({ success: true, devices_unbound: result.bound.length });
   });
 });
 
@@ -4737,34 +4769,55 @@ app.get('/api/rooms/:id/pad', requireAuth, (req, res) => {
 // 【S-16b】生成一次性配对码（10 分钟、一次有效）。已绑定的房间必须先解绑再配对。
 app.post('/api/rooms/:id/pad/pair', (req, res) => {
   var id = req.params.id;
-  db.query('SELECT id, name FROM rooms WHERE id = ? LIMIT 1', [id], function (err, rooms) {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!rooms || !rooms.length) return res.status(404).json({ error: '房间不存在' });
-    db.query('SELECT id FROM room_pads WHERE room_id = ? LIMIT 1', [id], function (err2, rows) {
-      if (err2) return res.status(500).json({ error: err2.message });
-      if (rows && rows.length) return res.status(409).json({ error: '该房间已绑定 PAD，请先解绑' });
+  var previous = padPairTails.get(id) || Promise.resolve();
+  var task = previous.catch(function () {}).then(function () {
+    return new Promise(function (resolve) {
       var code = crypto.randomBytes(4).toString('hex').toUpperCase();
       var exp = Date.now() + PAD_CODE_TTL_MS;
-      padPairCodes.set(id, { hash: padCodeHash(code), exp: exp });
-      logAction('pair', 'pad', { room_id: id, room_name: rooms[0].name, expires_at: new Date(exp).toISOString() });
-      res.json({ success: true, code: code, expires_at: new Date(exp).toISOString(), ttl_s: Math.floor(PAD_CODE_TTL_MS / 1000) });
+      withTransaction(async conn => {
+        const rooms = await queryConnection(conn, 'SELECT id, name FROM rooms WHERE id = ? FOR UPDATE', [id]);
+        if (!rooms.length) return { status: 404, error: '房间不存在' };
+        const rows = await queryConnection(conn, 'SELECT id FROM room_pads WHERE room_id = ? FOR UPDATE', [id]);
+        if (rows.length) return { status: 409, error: '该房间已绑定 PAD，请先解绑' };
+        return { success: true, code, expires_at: new Date(exp).toISOString(), ttl_s: Math.floor(PAD_CODE_TTL_MS / 1000), room_name: rooms[0].name };
+      }, (err, result) => {
+        try {
+          if (err) { res.status(500).json({ error: err.message }); return; }
+          if (result.error) { res.status(result.status).json({ error: result.error }); return; }
+          padPairCodes.set(id, { hash: padCodeHash(code), exp });
+          logAction('pair', 'pad', { room_id: id, room_name: result.room_name, expires_at: result.expires_at });
+          res.json({ success: true, code: result.code, expires_at: result.expires_at, ttl_s: result.ttl_s });
+        } finally {
+          resolve();
+        }
+      });
     });
+  });
+  padPairTails.set(id, task);
+  task.then(function () {
+    if (padPairTails.get(id) === task) padPairTails.delete(id);
+  }, function () {
+    if (padPairTails.get(id) === task) padPairTails.delete(id);
   });
 });
 
 // 【S-16c】解绑：删行即吊销 token —— PAD 下一次心跳收到 401 PAD_REVOKED，必须重新配对。
 app.delete('/api/rooms/:id/pad', (req, res) => {
   var id = req.params.id;
-  db.query('SELECT id, name FROM room_pads WHERE room_id = ? LIMIT 1', [id], function (err, rows) {
+  withTransaction(async conn => {
+    const rooms = await queryConnection(conn, 'SELECT id FROM rooms WHERE id = ? FOR UPDATE', [id]);
+    if (!rooms.length) return { status: 404, error: '房间不存在' };
+    const rows = await queryConnection(conn, 'SELECT id, name FROM room_pads WHERE room_id = ? FOR UPDATE', [id]);
+    if (!rows.length) return { status: 404, error: '该房间没有绑定 PAD' };
+    const pad = rows[0];
+    await queryConnection(conn, 'DELETE FROM room_pads WHERE id = ?', [pad.id]);
+    return { success: true, removed: pad.id, pad_name: pad.name, prior_code: padPairCodes.get(id) };
+  }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
-    var pad = rows && rows[0];
-    if (!pad) return res.status(404).json({ error: '该房间没有绑定 PAD' });
-    db.query('DELETE FROM room_pads WHERE id = ?', [pad.id], function (err2) {
-      if (err2) return res.status(500).json({ error: err2.message });
-      padPairCodes.delete(id);
-      logAction('unbind', 'pad', { room_id: id, pad_id: pad.id, pad_name: pad.name });
-      res.json({ success: true, removed: pad.id });
-    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    if (padPairCodes.get(id) === result.prior_code) padPairCodes.delete(id);
+    logAction('unbind', 'pad', { room_id: id, pad_id: result.removed, pad_name: result.pad_name });
+    res.json({ success: true, removed: result.removed });
   });
 });
 
@@ -4774,17 +4827,18 @@ app.post('/api/devices/:id/bind-room', (req, res) => {
   const roomId = (req.body || {}).room_id || null;
   const id = req.params.id;
   withTransaction(async conn => {
-    const rows = await queryConnection(conn, 'SELECT name, fingerprint, authorized, status FROM devices WHERE id = ? FOR UPDATE', [id]);
-    if (!rows.length) return { status: 404, error: '设备不存在' };
-    if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能绑定房间' };
-    if (rows[0].authorized !== 1) return { status: 409, error: '设备未授权，不能绑定房间' };
     let room = null;
     if (roomId) {
-      const rooms = await queryConnection(conn, 'SELECT id, name, config FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
+      const rooms = await queryConnection(conn, 'SELECT id, name, store_name, config FROM rooms WHERE id = ? FOR UPDATE', [roomId]);
       if (!rooms.length) return { status: 400, error: '绑定房间不存在' };
       room = rooms[0];
     }
-    await queryConnection(conn, 'UPDATE devices SET room_id = ? WHERE id = ?', [roomId, id]);
+    const rows = await queryConnection(conn, 'SELECT name, fingerprint, authorized, status, store FROM devices WHERE id = ? FOR UPDATE', [id]);
+    if (!rows.length) return { status: 404, error: '设备不存在' };
+    if (rows[0].status === 'blocked') return { status: 409, error: '设备已屏蔽，不能绑定房间' };
+    if (rows[0].authorized !== 1) return { status: 409, error: '设备未授权，不能绑定房间' };
+    await queryConnection(conn, 'UPDATE devices SET room_id = ?, store = ? WHERE id = ?',
+      [roomId, room ? room.store_name : rows[0].store, id]);
     return { success: true, device: rows[0], room: room };
   }, (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
