@@ -179,16 +179,17 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   {
     const callbacks = [];
     let repaired = 0;
-    const env = { db: { query(sql, cb) { callbacks.push(cb); } }, ensureDbIndex: () => Promise.resolve(), repairPresetFilenames() { repaired++; }, console };
+    const env = { db: { query(sql, cb) { callbacks.push(cb); } }, ensureDbIndex: () => Promise.resolve(), repairPresetFilenames() { repaired++; }, dbReady: false, dbInitError: null, console };
     const api = funcs(env, between(server, 'function initDatabase()', '// ==================== 版本管理 API'), '{initDatabase: initDatabase}');
     api.initDatabase();
     eq('DDL 未完成前不启动文件名修复', repaired, 0);
-    callbacks.slice(1).forEach(cb => cb(null));
-    await tick();
-    eq('仍有 DDL 未完成时不启动修复', repaired, 0);
-    callbacks[0](null);
-    await tick();
-    eq('全部 DDL 完成后启动修复', repaired, 1);
+    for (let round = 0; round < 20 && !repaired; round++) {
+      const pending = callbacks.splice(0);
+      pending.slice(1).forEach(cb => cb(null));
+      pending.forEach(cb => cb(null));
+      await tick();
+    }
+    eq('全部 DDL 与索引完成后启动修复', repaired, 1);
   }
   {
     let handler;

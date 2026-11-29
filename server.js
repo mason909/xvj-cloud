@@ -252,6 +252,7 @@ process.on('unhandledRejection', (reason) => {
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const config = require('./config');
 
 /**
@@ -287,12 +288,12 @@ function logAction(action, target, details, cb) {
   } catch (e) { done(e); }
 }
 
-function ensureDbIndex(table, index, columns) {
+function ensureDbIndex(table, index, columns, unique) {
   return new Promise((resolve, reject) => {
     db.query("SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?", [table, index], (err, rows) => {
       if (err) return reject(err);
       if (rows && rows[0] && Number(rows[0].n) > 0) return resolve();
-      db.query('ALTER TABLE `' + table + '` ADD INDEX `' + index + '` (' + columns + ')', indexErr => {
+      db.query('ALTER TABLE `' + table + '` ADD ' + (unique ? 'UNIQUE ' : '') + 'INDEX `' + index + '` (' + columns + ')', indexErr => {
         if (indexErr && indexErr.code !== 'ER_DUP_KEYNAME') return reject(indexErr);
         resolve();
       });
@@ -1995,7 +1996,12 @@ function withTransaction(work, done) {
     conn.beginTransaction((beginErr) => {
       if (beginErr) return finish(beginErr);
       Promise.resolve().then(() => work(conn)).then(
-        result => { conn.commit(commitErr => finish(commitErr, result)); },
+        result => {
+          conn.commit(commitErr => {
+            if (commitErr) commitErr.commitUncertain = true;
+            finish(commitErr, result);
+          });
+        },
         workErr => { conn.rollback(() => finish(workErr)); }
       );
     });
@@ -2534,13 +2540,22 @@ function reconcileDeviceRev(mqttId, reportedRev) {
  * @param {string} vName - 版本名（已 clampStr 到 50）
  * @param {number} vCode - 版本号
  */
-function reportDeviceVersion(deviceId, vName, vCode) {
+function upsertDeviceVersion(deviceId, vName, vCode, cb) {
   resolveDeviceId(deviceId, (id) => {
     db.query(
-      'INSERT INTO device_versions (device_id, version, version_code) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE version = ?, version_code = ?',
-      [id, vName, vCode, vName, vCode],
-      (verr) => { if (verr) console.error('同步设备版本失败:', id, verr.message); }
+      `INSERT INTO device_versions (device_id, version, version_code) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         version = IF(VALUES(version_code) >= version_code, VALUES(version), version),
+         version_code = GREATEST(version_code, VALUES(version_code))`,
+      [id, vName, vCode],
+      (err) => cb(err, id)
     );
+  });
+}
+
+function reportDeviceVersion(deviceId, vName, vCode) {
+  upsertDeviceVersion(deviceId, vName, vCode, (err) => {
+    if (err) console.error('同步设备版本失败:', deviceId, err.message);
   });
 }
 
@@ -4948,6 +4963,7 @@ setInterval(() => {
   );
 }, 10000); // 每 10 秒检查一次
 
+let dbReady = false, dbInitError = null;
 app.listen(PORT, () => {
   console.log(`🚀 XVJ 云后台服务启动: http://localhost:${PORT}`);
   // 这两项缺失时服务照常起（读接口与设备 MQTT 不受影响），但写接口会全线 401、管理台登录回 503：
@@ -5073,7 +5089,13 @@ function initDatabase() {
         md5 VARCHAR(32) DEFAULT NULL,
         changelog TEXT,
         is_latest TINYINT(1) DEFAULT 0,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY unique_version_code (version_code)
+      )
+    `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS apk_version_state (
+        id TINYINT PRIMARY KEY
       )
     `),
     // 旧库补列（MySQL 8 无 ADD COLUMN IF NOT EXISTS，靠 1060 错误码幂等）
@@ -5106,14 +5128,21 @@ function initDatabase() {
         UNIQUE KEY unique_pad_token (token_hash)
       )
     `)
-  ]).then(() => Promise.all([
+  ]).then(() => new Promise((resolve, reject) => {
+    db.query('INSERT IGNORE INTO apk_version_state (id) VALUES (1)', err => err ? reject(err) : resolve());
+  })).then(() => Promise.all([
+    ensureDbIndex('apk_versions', 'unique_version_code', 'version_code', true),
     ensureDbIndex('operation_logs', 'idx_action_created', 'action, created_at'),
     ensureDbIndex('operation_logs', 'idx_target_created', 'target, created_at'),
     ensureDbIndex('operation_logs', 'idx_created_at', 'created_at')
   ])).then(() => {
     console.log('✅ 数据库初始化完成');
+    dbReady = true;
+    dbInitError = null;
     repairPresetFilenames();
   }).catch(err => {
+    dbReady = false;
+    dbInitError = err.message;
     console.error('❌ 数据库初始化失败:', err.message);
   });
 }
@@ -5146,26 +5175,178 @@ app.get('/api/versions', (req, res) => {
   });
 });
 
-// 【S-12b】 获取最新版本（优先读库中 MD5，旧记录懒计算并回填）
-app.get('/api/version/latest', (req, res) => {
+// 【S-12b】 获取最新版本（旧记录懒计算 MD5；安装包缺失时明确报错，不下发死链）
+app.get('/api/version/latest', async (req, res) => {
   db.query('SELECT * FROM apk_versions WHERE is_latest = 1 ORDER BY version_code DESC LIMIT 1', async (err, results) => {
     if (err) return res.status(500).json({error:err.message});
     if (results.length === 0) return res.json({});
-
-    const apk = results[0];
-    const fullPath = path.join(__dirname, 'public', apk.filepath);
-    if (fs.existsSync(fullPath)) {
-      if (!apk.md5) {
-        try {
-          apk.md5 = await fileMd5(fullPath);
-          db.query('UPDATE apk_versions SET md5 = ? WHERE id = ?', [apk.md5, apk.id]);
-        } catch (e) { console.error('计算 APK MD5 失败:', e.message); }
-      }
+    try {
+      res.json(await ensureApkReady(results[0]));
+    } catch (e) {
+      res.status(e.status || 500).json({ error: e.message });
     }
-
-    res.json(apk);
   });
 });
+
+function apkLocalPath(filepath) {
+  if (typeof filepath !== 'string' || !/^\/apk\/[A-Za-z0-9_-]+\.apk$/.test(filepath)) return null;
+  return path.join(__dirname, 'public', filepath);
+}
+
+function apkCrc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function validateApkFile(fullPath) {
+  const handle = await fs.promises.open(fullPath, 'r');
+  const readAt = async (size, position) => {
+    const buffer = Buffer.alloc(size);
+    const {bytesRead} = await handle.read(buffer, 0, size, position);
+    if (bytesRead !== size) throw new Error('APK 文件读取不完整');
+    return buffer;
+  };
+  try {
+    const stat = await handle.stat();
+    if (stat.size < 22) return false;
+    const head = await readAt(4, 0);
+    if (!head.equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) return false;
+    const tailLength = Math.min(65557, stat.size);
+    const tail = await readAt(tailLength, stat.size - tailLength);
+    const end = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    if (end < 0 || end + 22 > tailLength || end + 22 + tail.readUInt16LE(end + 20) !== tailLength) return false;
+    const entries = tail.readUInt16LE(end + 10);
+    const directorySize = tail.readUInt32LE(end + 12);
+    const directoryOffset = tail.readUInt32LE(end + 16);
+    if (tail.readUInt16LE(end + 4) !== 0 || tail.readUInt16LE(end + 6) !== 0 || !entries || directorySize > 64 * 1024 * 1024) return false;
+    if (directoryOffset + directorySize + 22 > stat.size) return false;
+    const directory = await readAt(directorySize, directoryOffset);
+    let offset = 0, manifest = null;
+    for (let i = 0; i < entries; i++) {
+      if (offset + 46 > directory.length || directory.readUInt32LE(offset) !== 0x02014b50) return false;
+      const flags = directory.readUInt16LE(offset + 8);
+      const method = directory.readUInt16LE(offset + 10);
+      const nameLength = directory.readUInt16LE(offset + 28);
+      const extraLength = directory.readUInt16LE(offset + 30);
+      const commentLength = directory.readUInt16LE(offset + 32);
+      const localOffset = directory.readUInt32LE(offset + 42);
+      const next = offset + 46 + nameLength + extraLength + commentLength;
+      if (next > directory.length || (flags & 1) || (method !== 0 && method !== 8)) return false;
+      if (localOffset + 30 > directoryOffset) return false;
+      const name = directory.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
+      if (name === 'AndroidManifest.xml') {
+        if (manifest) return false;
+        manifest = {
+          name, flags, method, localOffset,
+          crc: directory.readUInt32LE(offset + 16),
+          compressedSize: directory.readUInt32LE(offset + 20),
+          size: directory.readUInt32LE(offset + 24)
+        };
+      }
+      offset = next;
+    }
+    if (offset !== directory.length || !manifest || !manifest.size || manifest.size > 64 * 1024 * 1024) return false;
+    if (manifest.method === 0 && manifest.compressedSize !== manifest.size) return false;
+    const local = await readAt(30, manifest.localOffset);
+    if (local.readUInt32LE(0) !== 0x04034b50 || local.readUInt16LE(6) !== manifest.flags || local.readUInt16LE(8) !== manifest.method) return false;
+    const localNameLength = local.readUInt16LE(26), localExtraLength = local.readUInt16LE(28);
+    const dataOffset = manifest.localOffset + 30 + localNameLength + localExtraLength;
+    if (dataOffset + manifest.compressedSize > directoryOffset) return false;
+    const localName = await readAt(localNameLength, manifest.localOffset + 30);
+    if (localName.toString('utf8') !== manifest.name) return false;
+    const compressed = await readAt(manifest.compressedSize, dataOffset);
+    let content;
+    try { content = manifest.method === 8 ? zlib.inflateRawSync(compressed, {maxOutputLength: 64 * 1024 * 1024}) : compressed; }
+    catch (e) { return false; }
+    return content.length === manifest.size && apkCrc32(content) === manifest.crc;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function ensureApkReady(apk) {
+  const fullPath = apkLocalPath(apk.filepath);
+  if (!fullPath) {
+    const err = new Error('版本安装包路径不合法');
+    err.status = 503;
+    throw err;
+  }
+  let valid = false;
+  try { valid = await validateApkFile(fullPath); } catch (e) {
+    const err = new Error('安装包文件缺失或不可读：' + apk.filename);
+    err.status = 503;
+    throw err;
+  }
+  if (!valid) {
+    const err = new Error('安装包文件损坏或不是有效 APK：' + apk.filename);
+    err.status = 503;
+    throw err;
+  }
+  if (!apk.md5) {
+    apk.md5 = await fileMd5(fullPath);
+    db.query('UPDATE apk_versions SET md5 = ? WHERE id = ?', [apk.md5, apk.id], err => {
+      if (err) console.error('回填 APK MD5 失败:', apk.id, err.message);
+    });
+  }
+  return apk;
+}
+
+function withVersionTransaction(work, done) {
+  if (!dbReady) {
+    const err = new Error(dbInitError || '数据库初始化尚未完成，请稍后重试');
+    err.status = 503;
+    return done(err);
+  }
+  withTransaction(async conn => {
+    const rows = await queryConnection(conn, 'SELECT id FROM apk_version_state WHERE id = 1 FOR UPDATE', []);
+    if (!rows.length) throw new Error('版本管理锁未初始化');
+    return work(conn);
+  }, done);
+}
+
+function pubMqttAck(topic, payload, opts) {
+  return new Promise((resolve, reject) => {
+    if (!mqttClient.connected) return reject(new Error('MQTT 未连接，未放入发送队列'));
+    let settled = false;
+    const finish = err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      err ? reject(err) : resolve();
+    };
+    const timer = setTimeout(() => finish(new Error('MQTT 发布确认超时')), 10000);
+    try { mqttClient.publish(topic, payload, opts || {}, finish); } catch (e) { finish(e); }
+  });
+}
+
+function publishApkUpdate(device, apk) {
+  const targets = [];
+  if (device && device.id) targets.push(device.id);
+  if (device && device.fingerprint && targets.indexOf(device.fingerprint) < 0) targets.push(device.fingerprint);
+  if (!targets.length) return Promise.reject(new Error('设备没有可推送的 MQTT 标识'));
+  const cmd = {
+    action: 'update', version: apk.version, version_code: apk.version_code,
+    md5: apk.md5, url: APK_DOWNLOAD_BASE + apk.filepath
+  };
+  const payload = JSON.stringify(cmd);
+  return Promise.all(targets.map(target => pubMqttAck('xvj/device/' + target + '/command', payload, { qos: 1 })));
+}
+
+function scheduleApkFileCleanup(filepath) {
+  const fullPath = apkLocalPath(filepath);
+  if (!fullPath) return;
+  const timer = setTimeout(() => {
+    db.query('SELECT COUNT(*) AS n FROM apk_versions WHERE filepath = ?', [filepath], (err, rows) => {
+      if (err) return console.error('清理 APK 前查引用失败:', err.message);
+      if (!rows || !rows[0] || Number(rows[0].n) === 0) safeUnlink(fullPath);
+    });
+  }, 30 * 60 * 1000);
+  if (timer.unref) timer.unref();
+}
 
 // 上传APK
 const uploadDir = path.join(__dirname, 'public/apk');
@@ -5173,101 +5354,108 @@ if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, {recursive:true});
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => cb(null, 'xvj-' + Date.now() + '.apk')
+  filename: (req, file, cb) => cb(null, 'xvj-' + Date.now().toString(36) + '-' + crypto.randomBytes(6).toString('hex') + '.apk')
 });
-const upload = multer({storage, limits:{fileSize:200*1024*1024}});
+const upload = multer({
+  storage,
+  limits: { fileSize: 200 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => /\.apk$/i.test(file.originalname || '') ? cb(null, true) : cb(new Error('只能上传 APK 文件'))
+});
+const uploadApk = (req, res, next) => upload.single('apk')(req, res, err => {
+  if (!err) return next();
+  if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'APK 文件不能超过 200MB' });
+  res.status(400).json({ error: err.message || '上传失败' });
+});
 
-// 【S-12c】 上传 APK 新版本（写入 apk_versions 表，标记 is_latest=1，落库 MD5）
-app.post('/api/versions/upload', upload.single('apk'), async (req, res) => {
+// 【S-12c】 上传 APK 新版本（版本号唯一，最新版迁移与插入同事务）
+app.post('/api/versions/upload', uploadApk, async (req, res) => {
   if (!req.file) return res.status(400).json({error:'No file uploaded'});
+  const failUpload = (status, error) => {
+    safeUnlink(req.file.path);
+    return res.status(status).json({ error });
+  };
+  const {version, version_code, changelog} = req.body || {};
+  if (typeof version !== 'string' || !version.trim() || version.trim().length > 50) {
+    return failUpload(400, 'version 必填且不能超过 50 个字符');
+  }
+  if (!/^\d+$/.test(String(version_code)) || Number(version_code) < 1 || Number(version_code) > 2147483647) {
+    return failUpload(400, 'version_code 必须是 1~2147483647 的整数');
+  }
+  const code = Number(version_code);
+  if (changelog !== undefined && (typeof changelog !== 'string' || Buffer.byteLength(changelog, 'utf8') > 65535)) {
+    return failUpload(400, '更新日志不能超过 65535 字节');
+  }
+  let valid = false;
+  try { valid = await validateApkFile(req.file.path); } catch (e) {}
+  if (!valid) return failUpload(400, '上传内容不是完整有效的 APK 文件');
+  let md5;
+  try { md5 = await fileMd5(req.file.path); } catch (e) { return failUpload(500, '计算 APK MD5 失败'); }
 
-  const {version, version_code, changelog} = req.body;
-  if (!version || !version_code) return res.status(400).json({error:'version and version_code required'});
-  const code = parseInt(version_code, 10);
-  if (isNaN(code) || code <= 0) { safeUnlink(req.file.path); return res.status(400).json({error:'version_code 必须是正整数'}); }
-
-  // 查重：同一 version_code 不允许重复上传
-  db.query('SELECT id, version FROM apk_versions WHERE version_code = ?', [code], async (err, dups) => {
-    if (err) return res.status(500).json({error:err.message});
-    if (dups && dups.length > 0) {
-      safeUnlink(req.file.path);
-      return res.status(409).json({error:'版本号 ' + code + ' 已存在（v' + dups[0].version + '），请使用新的版本号'});
-    }
-
-    let md5 = null;
-    try { md5 = await fileMd5(req.file.path); } catch (e) { console.error('上传 APK 算 MD5 失败:', e.message); }
-
-    // 先插新行（is_latest=0），成功后再把旧的清零、把新的置 1。
-    // 以前是反顺序：先 UPDATE 全表 is_latest=0 再 INSERT —— INSERT 一失败（version 超 VARCHAR(50)、
-    // 连接抖一下都算），全库就没有任何"最新版"了：/api/version/latest 回 {}、push-update 404，
-    // OTA 链路静默断到下次上传为止，而 public/apk 里还留着刚落盘的大包没人引用。
-    const filepath = '/apk/' + req.file.filename;
-    db.query(
+  const versionName = version.trim();
+  const filepath = '/apk/' + req.file.filename;
+  withVersionTransaction(async conn => {
+    const dups = await queryConnection(conn, 'SELECT id, version FROM apk_versions WHERE version_code = ?', [code]);
+    if (dups.length) return { status: 409, error: '版本号 ' + code + ' 已存在（v' + dups[0].version + '），请使用新的版本号' };
+    const current = await queryConnection(conn,
+      'SELECT version_code FROM apk_versions WHERE is_latest = 1 ORDER BY version_code DESC LIMIT 1', []);
+    const isLatest = !current.length || code > current[0].version_code;
+    const result = await queryConnection(conn,
       'INSERT INTO apk_versions (version, version_code, filename, filepath, size, md5, changelog, is_latest) VALUES (?, ?, ?, ?, ?, ?, ?, 0)',
-      [clampStr(version, 50), code, req.file.filename, filepath, req.file.size, md5, changelog || ''],
-      (err2, result) => {
-        if (err2) {
-          // 行没建成，文件就是纯垃圾，立刻回收（200MB 级别）
-          safeUnlink(req.file.path);
-          return res.status(500).json({error:err2.message});
-        }
-        const newRowId = result.insertId;
-        // 两条 UPDATE 任一失败都回滚新行：留着两个 is_latest=1 时，取最新的
-        // SELECT ... LIMIT 1 会随机挑一行，推送/轮询可能把旧版本当最新版发给设备
-        const promote = () => db.query('UPDATE apk_versions SET is_latest = 1 WHERE id = ?', [newRowId], (err3) => {
-          if (err3) return rollback(err3);
-          res.json({success:true, id:newRowId, filepath, md5});
+      [versionName, code, req.file.filename, filepath, req.file.size, md5, changelog || '']);
+    if (isLatest) {
+      await queryConnection(conn, 'UPDATE apk_versions SET is_latest = 0', []);
+      await queryConnection(conn, 'UPDATE apk_versions SET is_latest = 1 WHERE id = ?', [result.insertId]);
+    }
+    return { success: true, id: result.insertId, filepath, md5, is_latest: isLatest };
+  }, (err, result) => {
+    if (err && err.commitUncertain) {
+      return db.query('SELECT id, version, version_code, filepath, md5, is_latest FROM apk_versions WHERE version_code = ? AND md5 = ? AND filepath = ?',
+        [code, md5, filepath], (checkErr, rows) => {
+          if (!checkErr && rows && rows.length) {
+            const committed = Object.assign({success: true}, rows[0]);
+            logAction('upload', 'apk_version', { id: committed.id, version: versionName, version_code: code, md5 });
+            return res.json(committed);
+          }
+          res.status(500).json({ error: '数据库提交状态不明，APK 文件已保留；请按版本 Code ' + code + ' 核对后再重试' });
         });
-        const rollback = (err3) => db.query('DELETE FROM apk_versions WHERE id = ?', [newRowId], () => {
-          safeUnlink(req.file.path);
-          res.status(500).json({error:err3.message});
-        });
-        db.query('UPDATE apk_versions SET is_latest = 0', (err) => {
-          if (err) return rollback(err);
-          promote();
-        });
-      }
-    );
+    }
+    if (err && err.code === 'ER_DUP_ENTRY') return failUpload(409, '版本号刚刚已被占用，请重试');
+    if (err) return failUpload(err.status || 500, err.message);
+    if (result.error) return failUpload(result.status, result.error);
+    logAction('upload', 'apk_version', { id: result.id, version: versionName, version_code: code, md5 });
+    res.json(result);
   });
 });
 
-// 【S-12d】 删除 APK 版本（物理文件 + apk_versions 表记录）
-// 最新版不许直接删：删掉后 is_latest 一行都不剩，/api/version/latest 回 {}、
-// push-update 一律 404，OTA 链路就这么静默断掉（界面上只是"某一行不见了"）。
-// 要换新最新版就上传新版本（S-12c 会自动把 latest 移过去）。
+// 【S-12d】 删除 APK 版本（最新版不许删；文件延迟回收，避免伤到刚发出的 OTA 下载）
 app.delete('/api/versions/:id', (req, res) => {
   const id = req.params.id;
-  db.query('SELECT filepath, is_latest FROM apk_versions WHERE id = ?', [id], (err, results) => {
-    if (err) return res.status(500).json({error:err.message});
-    if (results.length === 0) return res.status(404).json({error:'版本记录不存在'});
-    if (results[0].is_latest) return res.status(409).json({error:'这是当前最新版，删掉后设备将无版本可更新；请先上传新版本再删旧版'});
-    // 先删记录再删文件：反顺序时若 DELETE 失败，就留下一行"记录在、文件已无"的死链，
-    // 设备按 URL 下载 404，而界面看上去一切正常
-    db.query('DELETE FROM apk_versions WHERE id = ?', [id], (err2) => {
-      if (err2) return res.status(500).json({error:err2.message});
-      const fullPath = path.join(__dirname, 'public', results[0].filepath);
-      safeUnlink(fullPath);
-      logAction('delete', 'apk_version', { id, filepath: results[0].filepath });
-      res.json({success:true});
-    });
+  withVersionTransaction(async conn => {
+    const results = await queryConnection(conn, 'SELECT filepath, is_latest FROM apk_versions WHERE id = ? FOR UPDATE', [id]);
+    if (!results.length) return { status: 404, error: '版本记录不存在' };
+    if (results[0].is_latest) return { status: 409, error: '这是当前最新版，删掉后设备将无版本可更新；请先上传新版本再删旧版' };
+    await queryConnection(conn, 'DELETE FROM apk_versions WHERE id = ?', [id]);
+    return { success: true, filepath: results[0].filepath };
+  }, (err, result) => {
+    if (err) return res.status(err.status || 500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    scheduleApkFileCleanup(result.filepath);
+    logAction('delete', 'apk_version', { id, filepath: result.filepath });
+    res.json({success:true});
   });
 });
 
-// 【S-12e】 设备上报版本（写入 device_versions 表）
-// 走 HTTP 的这条口目前没有任何客户端调用（APK 不发，前端只读 /api/device/versions）。
-// 在用的版本上报路径是 MQTT status 心跳 —— 见入站 status 分支里"设备版本上报"那段，它同样写 device_versions。
+// 【S-12e】 设备上报版本（兼容 HTTP 旧客户端；与 MQTT 心跳同走归一和防降级）
 app.post('/api/device/version', (req, res) => {
-  const {device_id, version, version_code} = req.body;
-  if (!device_id) return res.status(400).json({error:'device_id required'});
-  
-  db.query(
-    'INSERT INTO device_versions (device_id, version, version_code) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE version = ?, version_code = ?',
-    [device_id, version || '', version_code || 0, version || '', version_code || 0],
-    (err) => {
-      if (err) return res.status(500).json({error:err.message});
-      res.json({success:true});
-    }
-  );
+  const {device_id, version, version_code} = req.body || {};
+  if (!isSafeDeviceId(device_id)) return res.status(400).json({error:'device_id required'});
+  if (!/^\d+$/.test(String(version_code)) || Number(version_code) > 2147483647) {
+    return res.status(400).json({ error: 'version_code 必须是 0~2147483647 的整数' });
+  }
+  upsertDeviceVersion(device_id, clampStr(version, 50), Number(version_code), err => {
+    if (err) return res.status(500).json({error:err.message});
+    res.json({success:true});
+  });
 });
 
 // 【S-12f】 获取设备版本列表（JOIN devices + device_versions 表）
@@ -5285,28 +5473,27 @@ app.get('/api/device/versions', (req, res) => {
   });
 });
 
-// 【S-12g】 推送更新到指定设备（MQTT command 主题下发 APK 下载链接）
+// 【S-12g】 推送最新版本到指定设备（MQTT QoS1 确认后才报成功）
 app.post('/api/devices/:id/push-update', (req, res) => {
   const deviceId = req.params.id;
-  
-  db.query('SELECT * FROM apk_versions WHERE is_latest = 1 ORDER BY version_code DESC LIMIT 1', (err, versions) => {
-    if (err) return res.status(500).json({error:err.message});
-    if (versions.length === 0) return res.status(404).json({error:'No APK available'});
-    
-    const apk = versions[0];
-    // 查设备 id+fingerprint（双发防 OTA 后指纹漂移失联）
-    db.query('SELECT id, fingerprint FROM devices WHERE id = ?', [deviceId], (err2, devs) => {
-      if (err2 || devs.length === 0) return res.status(404).json({ error: '设备未找到' });
-      const cmd = {
-        action: 'update',
-        version: apk.version,
-        version_code: apk.version_code,
-        md5: apk.md5 || '',
-        url: APK_DOWNLOAD_BASE + apk.filepath
-      };
-      publishToDeviceCommand(devs[0], cmd);
-      logAction('push_update', 'device', { device_id: deviceId, version: apk.version, version_code: apk.version_code });
+  withVersionTransaction(async conn => {
+    const versions = await queryConnection(conn,
+      'SELECT * FROM apk_versions WHERE is_latest = 1 ORDER BY version_code DESC LIMIT 1', []);
+    if (!versions.length) return { status: 404, error: 'No APK available' };
+    const apk = await ensureApkReady(versions[0]);
+    const devs = await queryConnection(conn,
+      "SELECT id, fingerprint FROM devices WHERE id = ? AND authorized = 1 AND status <> 'blocked'", [deviceId]);
+    if (!devs.length) return { status: 404, error: '设备未找到或未授权' };
+    return { apk, device: devs[0] };
+  }, (err, result) => {
+    if (err) return res.status(err.status || 500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    publishApkUpdate(result.device, result.apk).then(() => {
+      logAction('push_update', 'device', { device_id: deviceId, version: result.apk.version, version_code: result.apk.version_code });
       res.json({success:true, message:'Update pushed'});
+    }).catch(e => {
+      console.error('推送 OTA 失败:', deviceId, e.message);
+      res.status(502).json({ error: 'MQTT 推送失败：' + e.message });
     });
   });
 });
@@ -5314,26 +5501,28 @@ app.post('/api/devices/:id/push-update', (req, res) => {
 // 【S-12h】 推送指定版本到所有已授权设备（MQTT 批量下发）
 app.post('/api/versions/:id/push-to-all', (req, res) => {
   const versionId = req.params.id;
-  db.query('SELECT * FROM apk_versions WHERE id = ?', [versionId], (err, versions) => {
-    if (err) return res.status(500).json({error: err.message});
-    if (versions.length === 0) return res.status(404).json({error: '版本不存在'});
-    const apk = versions[0];
-    db.query('SELECT id, fingerprint FROM devices WHERE authorized = 1', (err2, devices) => {
-      if (err2) return res.status(500).json({error: err2.message});
-      let pushed = 0;
-      devices.forEach(device => {
-        const cmd = {
-          action: 'update',
-          version: apk.version,
-          version_code: apk.version_code,
-          md5: apk.md5 || '',
-          url: APK_DOWNLOAD_BASE + apk.filepath
-        };
-        publishToDeviceCommand(device, cmd);
-        pushed++;
+  withVersionTransaction(async conn => {
+    const versions = await queryConnection(conn, 'SELECT * FROM apk_versions WHERE id = ?', [versionId]);
+    if (!versions.length) return { status: 404, error: '版本不存在' };
+    const apk = await ensureApkReady(versions[0]);
+    const devices = await queryConnection(conn,
+      "SELECT id, fingerprint FROM devices WHERE authorized = 1 AND status <> 'blocked'", []);
+    return { apk, devices };
+  }, (err, result) => {
+    if (err) return res.status(err.status || 500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    Promise.all(result.devices.map(async device => {
+      try { await publishApkUpdate(device, result.apk); return true; }
+      catch (e) { console.error('批量推送 OTA 失败:', device.id, e.message); return false; }
+    })).then(results => {
+      const pushed = results.filter(Boolean).length;
+      const failed = results.length - pushed;
+      logAction('push_update_all', 'device', {
+        version_id: versionId, version: result.apk.version,
+        version_code: result.apk.version_code, devices: pushed, failed
       });
-      logAction('push_update_all', 'device', { version_id: versionId, version: apk.version, version_code: apk.version_code, devices: pushed });
-      res.json({success: true, pushed, version: apk.version});
+      if (result.devices.length && !pushed) return res.status(502).json({ error: '所有设备均推送失败，请检查 MQTT 连接', pushed, failed });
+      res.json({success: true, pushed, failed, version: result.apk.version});
     });
   });
 });

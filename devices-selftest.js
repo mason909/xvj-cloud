@@ -58,7 +58,7 @@ function deferred() {
 
 (async function () {
   console.log('未注册设备服务端边界');
-  eq('事务提交回调不返回 mysql2 Query', /result => \{\s*conn\.commit\(commitErr => finish\(commitErr, result\)\);\s*\}/.test(server), true);
+  eq('事务提交回调不返回 mysql2 Query', /result => \{\s*conn\.commit\(commitErr => \{\s*if \(commitErr\) commitErr\.commitUncertain = true;\s*finish\(commitErr, result\);\s*\}\);\s*\}/.test(server), true);
   eq('事务回滚回调不返回 mysql2 Query', /workErr => \{\s*conn\.rollback\(\(\) => finish\(workErr\)\);\s*\}/.test(server), true);
   {
     const calls = [];

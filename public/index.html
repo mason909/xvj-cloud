@@ -797,6 +797,7 @@ body.nav-off .brand-name{display:inline}
 })();
 </script>
 <script>
+var _lvSeq = 0, _lvdSeq = 0;
 // 同步当前房间的设备
 async function syncCurrentRoom() {
     if (!s.df) { alert('请先选择一个客户'); return; }
@@ -1222,6 +1223,7 @@ function sp(p, force) {
         var lcb = document.getElementById('logAutoRefresh');
         if (lcb) lcb.checked = false;   // 复选框跟着停，否则显示"在自动刷新"其实没有
     }
+    if (s.versionPollInterval) { clearInterval(s.versionPollInterval); s.versionPollInterval = null; }
     if (s.opAutoRefreshTimer) {
         clearInterval(s.opAutoRefreshTimer);
         s.opAutoRefreshTimer = null;
@@ -1251,7 +1253,7 @@ function sp(p, force) {
         s.devicePollInterval = setInterval(pd, 30000);
     } else if (p === 'unregistered') { lu(); s.unregPollInterval = setInterval(pollUnreg, 30000); }
     else if (p === 'presets') lp();
-    else if (p === 'versions') { lv(); lvd(); }
+    else if (p === 'versions') { lv(); lvd(); s.versionPollInterval = setInterval(lvd, 30000); }
     else if (p === 'logs') { loadDeviceLogs(); }
     else if (p === 'operations') { loadOpLogs(); }
 }
@@ -7782,22 +7784,26 @@ _bindPvDelegation('pg');     // 预设素材网格
 // ==================== 版本管理 ====================
 async function lv() {
     var box = document.getElementById('vl');
-    var versions;
+    var seq = ++_lvSeq, versions;
     try { versions = asList(await apiGet('/api/versions')); }
-    catch (e) { if (box) box.innerHTML = '<div style="color:#f44336;padding:20px">版本列表读取失败: ' + esc(e.message) + '</div>'; return; }
+    catch (e) { if (seq === _lvSeq && s.p === 'versions' && box) box.innerHTML = '<div style="color:#f44336;padding:20px">版本列表读取失败: ' + esc(e.message) + '</div>'; return; }
+    if (seq !== _lvSeq || s.p !== 'versions' || !box) return;
     var h = '';
     versions.forEach(function(v) {
         var badge = v.is_latest ? '<span style="background:#28a745;padding:2px 8px;border-radius:4px;font-size:var(--fs-meta);margin-left:10px">最新</span>' : '';
         // size 可能为 null（历史行/上传时没量到）：null/1024/1024 是 0，不是报错，但会显示成
         // "0.00 MB" 让人以为包是空文件，这里直接标"大小未知"
         var sizeText = fmtBytes(v.size);
+        var deleting = s._versionDeleting === v.id;
+        var pushing = s._versionPushing === v.id;
+        var deleteAttr = v.is_latest ? ' disabled title="当前最新版不能删除，请先上传新版本"' : deleting ? ' disabled title="删除中…"' : '';
         h += '<div style="background:#1a1a1a;padding:15px;border-radius:8px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center">';
         h += '<div><div style="font-weight:bold;font-size:var(--fs-body)">v' + esc(v.version) + ' (Code: ' + esc(v.version_code) + ')' + badge + '</div>';
         h += '<div style="color:#888;font-size:var(--fs-meta);margin-top:5px">' + sizeText + ' | ' + esc(v.changelog || '无更新日志') + '</div>';
         h += '<div style="color:#666;font-size:var(--fs-micro)">' + esc(v.created_at) + '</div></div>';
-        h += '<div><button onclick="pushVersionToAll(' + escJsA(v.id) + ')" style="background:#e94560;color:#fff;border:none;padding:5px 10px;border-radius:4px;cursor:pointer;margin-right:8px">推送</button>';
+        h += '<div><button data-vpush="' + escA(v.id) + '" onclick="pushVersionToAll(' + escJsA(v.id) + ')" ' + (pushing ? 'disabled' : '') + ' style="background:#e94560;color:#fff;border:none;padding:5px 10px;border-radius:4px;cursor:' + (pushing ? 'wait' : 'pointer') + ';opacity:' + (pushing ? '.5' : '1') + ';margin-right:8px">' + (pushing ? '推送中…' : '推送') + '</button>';
         h += '<a href="' + escA(v.filepath) + '" target="_blank" style="color:#e94560;margin-right:10px">下载</a>';
-        h += '<button onclick="dv(' + escJsA(v.id) + ')" style="background:#dc3545;color:#fff;border:none;padding:5px 10px;border-radius:4px;cursor:pointer">删除</button></div>';
+        h += '<button data-vdelete="' + escA(v.id) + '" onclick="dv(' + escJsA(v.id) + ')" ' + deleteAttr + ' style="background:#dc3545;color:#fff;border:none;padding:5px 10px;border-radius:4px;cursor:' + (v.is_latest || deleting ? 'not-allowed' : 'pointer') + ';opacity:' + (v.is_latest || deleting ? '.45' : '1') + '">' + (deleting ? '删除中…' : '删除') + '</button></div>';
         h += '</div>';
     });
     if (versions.length === 0) h = '<div style="color:#666;text-align:center;padding:40px">暂无版本</div>';
@@ -7805,15 +7811,18 @@ async function lv() {
 }
 
 async function lvd() {
-    var devices;
+    var seq = ++_lvdSeq, devices;
     try { devices = asList(await apiGet('/api/device/versions')); }
     catch (e) {
         var box = document.getElementById('dev');
-        if (box) box.innerHTML = '<div style="color:#f44336;padding:20px">设备版本读取失败: ' + esc(e.message) + '</div>';
+        if (seq === _lvdSeq && s.p === 'versions' && box) box.innerHTML = '<div style="color:#f44336;padding:20px">设备版本读取失败: ' + esc(e.message) + '</div>';
         return;
     }
+    if (seq !== _lvdSeq || s.p !== 'versions') return;
+    var box = document.getElementById('dev');
+    if (!box) return;
     if (devices.length === 0) {
-        document.getElementById('dev').innerHTML = '<div style="color:#666;text-align:center;padding:40px">暂无设备</div>';
+        box.innerHTML = '<div style="color:#666;text-align:center;padding:40px">暂无设备</div>';
         return;
     }
     var h = '<table style="width:100%;border-collapse:collapse"><tr style="background:#1a1a1a"><th style="padding:10px;text-align:left">设备ID</th><th style="padding:10px;text-align:left">店铺</th><th style="padding:10px;text-align:left">版本</th><th style="padding:10px;text-align:left">状态</th><th style="padding:10px;text-align:left">操作</th></tr>';
@@ -7824,26 +7833,29 @@ async function lvd() {
         // 属性用 escA、文本用 esc、内联 JS 串用 escJsA；文本必须先截断再转义，
         // 反顺序会把实体切断（&#39 少个分号），页面上就露出裸转义串。
         var idText = esc(String(d.id || '').substring(0, 16));
+        var pushing = s._devicePushing === d.id;
         h += '<tr style="border-bottom:1px solid #333">';
         h += '<td style="padding:10px" title="' + escA(d.id) + '">' + idText + '</td>';
         h += '<td style="padding:10px">' + esc(d.store || '-') + '</td>';
         h += '<td style="padding:10px">' + versionInfo + '</td>';
         h += '<td style="padding:10px"><span style="color:' + statusColor + '">' + esc(d.status) + '</span></td>';
-        h += '<td style="padding:10px"><button onclick="pushUpdate(\'' + escJsA(d.id) + '\')" style="background:#e94560;color:#fff;border:none;padding:5px 10px;border-radius:4px;cursor:pointer">推送更新</button></td>';
+        h += '<td style="padding:10px"><button data-dpush="' + escA(d.id) + '" onclick="pushUpdate(\'' + escJsA(d.id) + '\')" ' + (pushing ? 'disabled' : '') + ' style="background:#e94560;color:#fff;border:none;padding:5px 10px;border-radius:4px;cursor:' + (pushing ? 'wait' : 'pointer') + ';opacity:' + (pushing ? '.5' : '1') + '">' + (pushing ? '推送中…' : '推送更新') + '</button></td>';
         h += '</tr>';
     });
     h += '</table>';
-    document.getElementById('dev').innerHTML = h;
+    box.innerHTML = h;
 }
 
 async function uv() {
+    if (s._versionUploading) return;
     var version = document.getElementById('vcode').value.trim();
     var version_code = document.getElementById('vcode2').value.trim();
     var changelog = document.getElementById('vchangelog').value;
     var file = document.getElementById('vfile').files[0];
     if (!version || !version_code || !file) { alert('请填写版本号、版本Code并选择APK文件'); return; }
-    if (!/^\d+$/.test(version_code) || parseInt(version_code, 10) <= 0) { alert('版本Code必须是正整数'); return; }
+    if (!/^\d+$/.test(version_code) || Number(version_code) <= 0 || Number(version_code) > 2147483647) { alert('版本Code必须是1~2147483647的整数'); return; }
     // 200MB 的包按错误网络算要传几分钟，没有反馈看上去就是"按钮没反应"
+    s._versionUploading = true;
     var btn = document.getElementById('uvBtn');
     var oldBtn = btn ? btn.textContent : null;
     if (btn) { btn.disabled = true; btn.textContent = '上传中…（大包可能几分钟）'; }
@@ -7856,23 +7868,30 @@ async function uv() {
         var res = await apiCall('/api/versions/upload', { method: 'POST', body: formData });
         document.getElementById('vfile').value = '';   // 不清的话下次点上传还是这个包，容易重复入库
         alert('上传成功！MD5: ' + (res.md5 || '未计算'));
-        lv();
+        await lv();
     } catch (e) {
         alert('上传失败: ' + e.message);
     } finally {
+        s._versionUploading = false;
         if (btn) { btn.disabled = false; btn.textContent = oldBtn; }
     }
 }
 
 async function dv(id) {
+    if (s._versionDeleting) return;
     if (!confirm('确定删除此版本?')) return;
+    s._versionDeleting = id;
+    var btn = document.querySelector('[data-vdelete="' + escA(id) + '"]');
+    if (btn) { btn.disabled = true; btn.textContent = '删除中…'; btn.style.opacity = '.5'; btn.style.cursor = 'wait'; }
     try {
         await apiCall('/api/versions/' + encodeURIComponent(id), { method: 'DELETE' });
-        lv();
     } catch (e) {
         // 服务端现在会对"当前最新版"回 409（删了设备就无版本可升），必须显出来：
         // 以前只 `if (res.success) lv()`，失败时点删除毫无反应
         alert('删除失败: ' + e.message);
+    } finally {
+        s._versionDeleting = null;
+        await lv();
     }
 }
 
@@ -8024,21 +8043,35 @@ async function deviceScreenshot(id, online) {
 }
 
 async function pushUpdate(deviceId) {
+    if (s._devicePushing) return;
+    s._devicePushing = deviceId;
+    var btn = document.querySelector('[data-dpush="' + escA(deviceId) + '"]');
+    if (btn) { btn.disabled = true; btn.textContent = '推送中…'; btn.style.opacity = '.5'; btn.style.cursor = 'wait'; }
     try {
         await apiCall('/api/devices/' + encodeURIComponent(deviceId) + '/push-update', { method: 'POST' });
-        alert('推送成功！');
+        alert('下发成功：broker 已接收消息，设备安装进度请查看版本回报');
     } catch (e) {
         alert('推送失败: ' + e.message);
+    } finally {
+        s._devicePushing = null;
+        await lvd();
     }
 }
 
 async function pushVersionToAll(versionId) {
-    if (!confirm('确定向所有在线设备推送此版本？')) return;
+    if (s._versionPushing) return;
+    if (!confirm('确定向所有已授权设备推送此版本？')) return;
+    s._versionPushing = versionId;
+    var btn = document.querySelector('[data-vpush="' + escA(versionId) + '"]');
+    if (btn) { btn.disabled = true; btn.textContent = '推送中…'; btn.style.opacity = '.5'; btn.style.cursor = 'wait'; }
     try {
         var res = await apiCall('/api/versions/' + encodeURIComponent(versionId) + '/push-to-all', { method: 'POST' });
-        alert('已推送 v' + res.version + ' 到 ' + res.pushed + ' 台设备');
+        alert('v' + res.version + '：broker 已接收 ' + res.pushed + ' 台' + (res.failed ? '，失败 ' + res.failed + ' 台' : '') + '；安装进度请查看设备版本回报');
     } catch (e) {
         alert('推送失败: ' + e.message);
+    } finally {
+        s._versionPushing = null;
+        await lv();
     }
 }
 
