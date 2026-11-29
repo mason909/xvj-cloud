@@ -261,6 +261,18 @@ const config = require('./config');
  * @param {string} target - 操作对象（如 'material'/'device'/'room'）
  * @param {object} details - 详细信息（JSON 序列化后存储）
  */
+// 命令回执需要完整载荷，审计日志不需要凭据：递归脱敏，避免嵌套字段绕过。
+const AUDIT_SECRET_RE = /token|upload[_-]?url|authorization|password|passwd|secret|api[_-]?key/i;
+function auditCommandDetails(value) {
+  if (Array.isArray(value)) return value.map(auditCommandDetails);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  Object.keys(value).forEach(key => {
+    out[key] = AUDIT_SECRET_RE.test(key) ? '[REDACTED]' : auditCommandDetails(value[key]);
+  });
+  return out;
+}
+
 function logAction(action, target, details, cb) {
   // details 是 undefined 时 JSON.stringify 返回 undefined（不是字符串 "undefined"），
   // mysql2 会在"绑参阶段"同步抛 Bind parameters must not contain undefined —— 那是 throw 而不是
@@ -2205,7 +2217,8 @@ function handleMqttMessage(topic, message) {
             sendAuthResponse(deviceId, false, '设备未注册', '');
           } else {
             const authorized = device.status !== 'blocked' && device.authorized === 1;
-            sendAuthResponse(deviceId, authorized, device.status === 'blocked' ? '设备已被屏蔽，请联系管理员' : (authorized ? '已授权' : '未授权'), authorized ? device.room_id : '');
+            // OTA 后自报 id 可能是 fingerprint：房间授权复核用规范 id，MQTT payload 仍保留自报 id 供 APK 认领。
+            sendAuthResponse(deviceId, authorized, device.status === 'blocked' ? '设备已被屏蔽，请联系管理员' : (authorized ? '已授权' : '未授权'), authorized ? device.room_id : '', device.id);
           }
         });
         break;
@@ -2346,7 +2359,7 @@ function handleDeviceRegister(deviceId, data) {
             (uerr) => { if (uerr) console.error('❌ 设备信息更新失败:', deviceId, uerr.message); }
           );
           
-          sendAuthResponse(deviceId, true, '欢迎回来', device.room_id || '');
+          sendAuthResponse(deviceId, true, '欢迎回来', device.room_id || '', device.id);
         }
       }
     }
@@ -2360,7 +2373,7 @@ function handleDeviceRegister(deviceId, data) {
 // ============================================================================
 
 // 发送授权响应
-function sendAuthResponse(deviceId, authorized, message, roomId) {
+function sendAuthResponse(deviceId, authorized, message, roomId, canonicalDeviceId) {
   // debug: sendAuthResponse
   // FIX: 改为 xvj/auth/response，与 APP 订阅的 AUTH_TOPIC 对应
   const topic = `xvj/auth/response`;
@@ -2370,7 +2383,7 @@ function sendAuthResponse(deviceId, authorized, message, roomId) {
     // 同步获取房间素材配置
     const roomQuery = `SELECT r.config FROM rooms r JOIN devices d ON d.id = ?
       WHERE r.id = ? AND d.authorized = 1 AND d.status <> 'blocked'`;
-    db.query(roomQuery, [deviceId, roomId], (err, results) => {
+    db.query(roomQuery, [canonicalDeviceId || deviceId, roomId], (err, results) => {
       if (err) return console.error('查询授权状态失败:', err.message);
       if (results.length > 0) {
         try {
@@ -2817,7 +2830,7 @@ app.post('/api/devices/:id/command', (req, res) => {
         // 与授权响应 / 房间同步 / 自动通知同构的一套载荷（A01/B01 scene-prefixed + rev）
         const syncCmd = syncCommandPayload(room_id, roomConfig);
         publishToDeviceCommand({ id: deviceId, fingerprint }, syncCmd);
-        logAction('sync', 'device', { device_id: deviceId, command: syncCmd });
+        logAction(cmd.action, 'device', { device_id: deviceId, command: auditCommandDetails(syncCmd) });
         res.json({ success: true, command: syncCmd });
       }
     );
@@ -2835,7 +2848,7 @@ app.post('/api/devices/:id/command', (req, res) => {
       cmd.upload_url = APK_DOWNLOAD_BASE + '/api/device/' + encodeURIComponent(id) + '/screenshot';
     }
     publishToDeviceCommand(rows[0], cmd);
-    logAction('sync', 'device', { device_id: deviceId, command: cmd });
+    logAction(cmd.action, 'device', { device_id: deviceId, command: auditCommandDetails(cmd) });
     res.json({ success: true, command: cmd });
   });
 });
@@ -4000,6 +4013,50 @@ const uploadMiddleware = multer({
   limits: { fileSize: UPLOAD_MAX_SIZE }
 }).single("file");
 
+// LOGO 旧文件延迟回收：只认本目录的 logo-* 成品，tmp 与未知文件一律不动。
+// 宽限期内仍可能被未保存/保存失败的配置引用；到期后在房间锁内重读 config，查不到/解析失败就保留。
+const LOGO_GC_DELAY_MS = 60 * 1000;
+const logoGcTimers = new Map();
+const LOGO_GC_FILE_RE = /^logo-[a-f0-9]{6,32}\.(?:mp4|webm|mov|avi|mkv|jpg)$/;
+function scheduleLogoGc(roomId) {
+  if (logoGcTimers.has(roomId)) return;
+  const timer = setTimeout(() => {
+    logoGcTimers.delete(roomId);
+    collectLogoGarbage(roomId);
+  }, LOGO_GC_DELAY_MS);
+  if (timer.unref) timer.unref();
+  logoGcTimers.set(roomId, timer);
+}
+function collectLogoGarbage(roomId) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(roomId)) return;
+  acquireFolderLock('logos/' + roomId, release => {
+    try {
+      db.query('SELECT config FROM rooms WHERE id = ?', [roomId], (err, rows) => {
+        try {
+          if (err || !rows || rows.length === 0) return;
+          let cfg = null;
+          try { cfg = typeof rows[0].config === 'string' ? JSON.parse(rows[0].config) : rows[0].config; }
+          catch (e) { return; }
+          const logo = cfg && cfg.logo;
+          if (!logo || typeof logo.url !== 'string' || typeof logo.thumbnail !== 'string') return;
+          const relDir = '/uploads/logos/' + roomId + '/';
+          const refs = new Set([logo.url, logo.thumbnail]);
+          const dir = path.join(__dirname, 'public', 'uploads', 'logos', roomId);
+          const cutoff = Date.now() - LOGO_GC_DELAY_MS;
+          fs.readdirSync(dir).forEach(file => {
+            if (!LOGO_GC_FILE_RE.test(file) || refs.has(relDir + file)) return;
+            const full = path.join(dir, file);
+            try {
+              if (fs.statSync(full).mtimeMs > cutoff) return;
+              safeUnlink(full);
+            } catch (e) { /* 保留无法可靠判断的文件 */ }
+          });
+        } finally { release(); }
+      });
+    } catch (e) { release(); }
+  });
+}
+
 /**
  * LOGO 专用上传（POST /api/rooms/:id/logo）：落盘到 public/uploads/logos/<roomId>/。
  * 只收视频扩展名白名单里的文件，上限 100MB（LOGO 是循环小片，500MB 的素材上限在这里只会让误传变慢）。
@@ -4028,11 +4085,37 @@ app.post("/api/upload", (req, res) => {
   const folder = uploadFolderOf(req);
   if (!folder) return res.status(400).json({ error: "invalid folder" });
   acquireFolderLock(folder, release => {
-    res.once('finish', release);
-    res.once('close', release);
+    let settled = false, cancelled = false, released = false, insertStarted = false;
+    let thumbnail = null, resolution = null;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      release();
+    };
+    const cleanup = () => {
+      if (req.file) safeUnlink(req.file.path);
+      if (thumbnail) safeUnlink(__dirname + thumbnail);
+    };
+    const cancelComplete = () => { cleanup(); releaseOnce(); };
+    // 正常响应只在落库回调里发送；close 不能提前解锁，否则删除目录会与后处理交错。
+    res.once('close', () => {
+      if (settled) return;
+      // 只标记取消；ffmpeg 仍可能写 faststart 临时文件，等它结束后再统一清理，避免删掉又被重建。
+      cancelled = true;
+    });
+    const respond = (status, body) => {
+      if (settled) return;
+      settled = true;
+      try { res.status(status).json(body); } finally { releaseOnce(); }
+    };
+    const processingFailed = (e) => {
+      cleanup();
+      if (cancelled) return releaseOnce();
+      respond(500, { error: e.message });
+    };
     uploadMiddleware(req, res, (err) => {
-      if (err) return res.status(400).json({ error: err.message });
-      if (!req.file) return res.status(400).json({ error: "no file" });
+      if (err) return respond(400, { error: err.message });
+      if (!req.file) return respond(400, { error: "no file" });
 
       // 原名先按 UTF-8 反解（见 decodeUploadName）：这一句决定 materials.name/filename 里
       // 存的是用户起的名字还是一串 latin1 乱码，落盘名不受影响（那边只保留 ASCII 基名）。
@@ -4049,39 +4132,39 @@ app.post("/api/upload", (req, res) => {
       else if (UPLOAD_IMAGE_EXT.includes(ext)) type = "image";
       if (!type) {
         safeUnlink(req.file.path);
-        return res.status(400).json({ error: "unsupported file type: " + ext });
+        return respond(400, { error: "unsupported file type: " + ext });
       }
 
       const url = "/uploads/" + folder + "/" + req.file.filename;
-      let thumbnail = null;
-      let resolution = null;
 
       const finish = (md5) => {
+        if (cancelled) return cancelComplete();
         const wanted = clampStr(originalName, 255);
         uniqueMaterialFilename(folder, wanted, (nameErr, storedName, renamed) => {
           if (nameErr) {
-            try { require('fs').unlinkSync(req.file.path); } catch (e2) {}
-            if (thumbnail) { try { require('fs').unlinkSync(__dirname + thumbnail); } catch (e2) {} }
-            return res.status(500).json({ error: nameErr.message });
+            cleanup();
+            return respond(500, { error: nameErr.message });
           }
+          if (cancelled) return cancelComplete();
           const displayName = storedName.replace(/\.[^.]+$/, '');
           const id = uuidv4();
           // name/filename/resolution 都按列宽截断：STRICT_TRANS_TABLES 下超宽是整条 INSERT 失败，
           // 而这里的失败分支会把刚上传完的大文件连同缩略图一起 unlink ——
           // 用户看到的只有"上传失败"五个字，200MB 白传了。文件名是用户随便起的，拦不住，只能截。
+          insertStarted = true;
           db.query("INSERT INTO materials (id,name,filename,url,type,folder,thumbnail,resolution,md5) VALUES (?,?,?,?,?,?,?,?,?)",
             [id, clampStr(displayName, 255), storedName, url, type, folder, thumbnail,
              resolution ? clampStr(resolution, 20) : null, md5 || null],
             (e) => {
+              if (cancelled) return releaseOnce();
               if (e) {
-                try { require('fs').unlinkSync(req.file.path); } catch (e2) {}
-                if (thumbnail) { try { require('fs').unlinkSync(__dirname + thumbnail); } catch (e2) {} }
-                return res.status(500).json({ error: e.message });
+                cleanup();
+                return respond(500, { error: e.message });
               }
               // 改名时把用户原本要的名字一起记账：排查"名字怎么被改了"时一眼看得懂
               logAction('upload', 'material', { id, name: displayName, folder, type, md5,
                 ...(renamed ? { original_filename: wanted } : {}) });
-              res.json({ id, name: displayName, filename: storedName, url, type, folder, thumbnail, resolution, md5: md5 || null });
+              respond(200, { id, name: displayName, filename: storedName, url, type, folder, thumbnail, resolution, md5: md5 || null });
             }
           );
         });
@@ -4090,6 +4173,7 @@ app.post("/api/upload", (req, res) => {
       if (type === "video") {
         (async () => {
           await remuxFaststart(req.file.path);
+          if (cancelled) return;
           try {
             const thumbFile = req.file.filename.replace(/\.[^.]+$/, '') + '.jpg';
             const thumbPath = __dirname + "/public/uploads/" + folder + "/" + thumbFile;
@@ -4100,8 +4184,9 @@ app.post("/api/upload", (req, res) => {
               ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
             resolution = probe.trim();
           } catch (e) { /* 缩略图/分辨率失败不阻断上传 */ }
+          if (cancelled) return;
           md5FileStream(req.file.path).then(finish).catch(() => finish(null));
-        })();
+        })().catch(processingFailed).finally(() => { if (cancelled && !insertStarted) cancelComplete(); });
       } else {
         (async () => {
           try {
@@ -4109,6 +4194,7 @@ app.post("/api/upload", (req, res) => {
               ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
             resolution = probe.trim();
           } catch (e) { /* 分辨率探测失败不阻断上传 */ }
+          if (cancelled) return;
           // 图片以前直接 finish(null) —— 等于每只图片素材永远没有内容指纹。
           // 设备端 syncFolderWithIds 的判定顺序是「md5 一致 → 跳过」，md5 为空就只能退到
           // ETag/Last-Modified 复核；而装 APK 与 OTA 都会清掉 prefs（168 实测），那时连 ETag 缓存都没有，
@@ -4116,7 +4202,7 @@ app.post("/api/upload", (req, res) => {
           // 摘要算的是落盘后的字节，与 room-materials-v2 下发的 md5、设备下载到的文件同源。
           // 失败仍按"无指纹"放行：不能因为一次哈希出错就把用户的上传报成失败。
           md5FileStream(req.file.path).then(finish).catch(() => finish(null));
-        })();
+        })().catch(processingFailed).finally(() => { if (cancelled && !insertStarted) cancelComplete(); });
     }
     });
   });
@@ -4127,59 +4213,65 @@ app.post("/api/upload", (req, res) => {
  * 只落文件 + 返回元数据，不直接写 config：config 仍由「LOGO设置」页读整份 → 改 logo → PUT 回去，
  * 与会话里其它配置写入口同一条链（rev / 下发 / 对账都走收敛点）。
  * 落盘名 = logo-<md5 前 12><ext>：内容一变 URL 就变，绕开 /uploads 的 1 天强缓存；
- * 同目录旧 logo-* 文件顺手清掉，只留当前这一份 + 首帧缩略图。
+ * 同目录旧 logo-* 文件延迟回收：仅保存成功后触发，到期重查当前配置，仍被引用就保留。
  * 首帧缩略图用于管理台画布预览（设备端不用它）。
  */
 app.post('/api/rooms/:id/logo', (req, res) => {
   const roomId = String(req.params.id || '');
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(roomId)) return res.status(400).json({ error: 'invalid room id' });
-  db.query('SELECT id FROM rooms WHERE id = ?', [roomId], (errDb, rows) => {
-    if (errDb) return res.status(500).json({ error: errDb.message });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: '房间不存在' });
-    logoUploadMiddleware(req, res, (err) => {
-      if (err) return res.status(400).json({ error: err.message });
-      if (!req.file) return res.status(400).json({ error: 'no file' });
-      const tmp = req.file.path;
-      const dir = path.dirname(tmp);
-      const originalName = decodeUploadName(req.file.originalname) || 'logo';
-      (async () => {
-        await remuxFaststart(tmp);
-        const md5 = await md5FileStream(tmp);
-        const ext = path.extname(tmp).toLowerCase();
-        const base = 'logo-' + md5.slice(0, 12);
-        const finalPath = path.join(dir, base + ext);
-        const thumbPath = path.join(dir, base + '.jpg');
-        fs.renameSync(tmp, finalPath);
-        let width = 0, height = 0, hasThumb = false;
-        try {
-          const probe = await execFileAsync('ffprobe',
-            ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', finalPath]);
-          const wh = String(probe).trim().split(',').map(n => parseInt(n, 10));
-          width = wh[0] || 0; height = wh[1] || 0;
-          await execFileAsync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
-            '-i', finalPath, '-frames:v', '1', '-q:v', '2', thumbPath]);
-          hasThumb = true;
-        } catch (e) { /* 探测/首帧失败不阻断上传，前端会退回不显示预览 */ }
-        // 清掉同目录里不属于这一版的旧文件（替换 LOGO / 上次失败留下的 tmp）
-        try {
-          fs.readdirSync(dir).forEach(f => {
-            if (f === path.basename(finalPath) || f === path.basename(thumbPath)) return;
-            safeUnlink(path.join(dir, f));
+  acquireFolderLock('logos/' + roomId, release => {
+    db.query('SELECT id FROM rooms WHERE id = ?', [roomId], (errDb, rows) => {
+      if (errDb) { release(); return res.status(500).json({ error: errDb.message }); }
+      if (!rows || rows.length === 0) { release(); return res.status(404).json({ error: '房间不存在' }); }
+      logoUploadMiddleware(req, res, (err) => {
+        if (err) { release(); return res.status(400).json({ error: err.message }); }
+        if (!req.file) { release(); return res.status(400).json({ error: 'no file' }); }
+        const tmp = req.file.path;
+        const dir = path.dirname(tmp);
+        const originalName = decodeUploadName(req.file.originalname) || 'logo';
+        let renamed = false, completed = false;
+        let finalPath = null;
+        (async () => {
+          await remuxFaststart(tmp);
+          const md5 = await md5FileStream(tmp);
+          const ext = path.extname(tmp).toLowerCase();
+          const base = 'logo-' + md5.slice(0, 12);
+          finalPath = path.join(dir, base + ext);
+          const thumbPath = path.join(dir, base + '.jpg');
+          fs.renameSync(tmp, finalPath);
+          renamed = true;
+          let width = 0, height = 0, hasThumb = false;
+          try {
+            const probe = await execFileAsync('ffprobe',
+              ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', finalPath]);
+            const wh = String(probe).trim().split(',').map(n => parseInt(n, 10));
+            width = wh[0] || 0; height = wh[1] || 0;
+            await execFileAsync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+              '-i', finalPath, '-frames:v', '1', '-q:v', '2', thumbPath]);
+            hasThumb = true;
+          } catch (e) { /* 探测/首帧失败不阻断上传，前端会退回不显示预览 */ }
+          const relDir = '/uploads/logos/' + roomId + '/';
+          logAction('upload', 'logo', { room: roomId, filename: originalName, md5, size: fs.statSync(finalPath).size });
+          completed = true;
+          res.json({
+            url: relDir + base + ext,
+            thumbnail: hasThumb ? relDir + base + '.jpg' : '',
+            filename: originalName,
+            md5,
+            size: fs.statSync(finalPath).size,
+            width, height
           });
-        } catch (e) { /* 清理失败无碍 */ }
-        const relDir = '/uploads/logos/' + roomId + '/';
-        logAction('upload', 'logo', { room: roomId, filename: originalName, md5, size: fs.statSync(finalPath).size });
-        res.json({
-          url: relDir + base + ext,
-          thumbnail: hasThumb ? relDir + base + '.jpg' : '',
-          filename: originalName,
-          md5,
-          size: fs.statSync(finalPath).size,
-          width, height
+        })().catch(e => {
+          safeUnlink(tmp);
+          res.status(500).json({ error: 'LOGO 处理失败: ' + e.message });
+        }).finally(() => {
+          release();
+          // 只清理本次明确创建的失败 tmp/成品；旧 LOGO 只能交给上面的延迟 GC。
+          if (!completed) {
+            if (!renamed) safeUnlink(tmp);
+            else safeUnlink(finalPath);
+          }
         });
-      })().catch(e => {
-        safeUnlink(tmp);
-        res.status(500).json({ error: 'LOGO 处理失败: ' + e.message });
       });
     });
   });
@@ -4652,44 +4744,52 @@ app.put('/api/rooms/:id', (req, res) => {
   // 避免 windows 字段被 incoming config 中的空数组覆盖
   if (config !== undefined) {
     const saveConfig = () => {
-      db.query('SELECT config, name FROM rooms WHERE id=?', [id], (errDb, rowsDb) => {
-        if (errDb) return res.status(500).json({ error: errDb.message });
-        if (!rowsDb || rowsDb.length === 0) return res.status(404).json({ error: '房间不存在' });
+      // 与 LOGO 上传/GC 共用房间锁：保存成功后的回收不会删到并发上传或刚选中的新文件。
+      acquireFolderLock('logos/' + id, release => {
+        db.query('SELECT config, name FROM rooms WHERE id=?', [id], (errDb, rowsDb) => {
+          if (errDb) { release(); return res.status(500).json({ error: errDb.message }); }
+          if (!rowsDb || rowsDb.length === 0) { release(); return res.status(404).json({ error: '房间不存在' }); }
 
-        if (baseRev && baseRev !== roomConfigRev(rowsDb[0])) {
-          return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试', config_rev: roomConfigRev(rowsDb[0]) });
-        }
-        var existingConfig = parseRoomConfig(rowsDb[0].config);
-        var roomName = rowsDb[0].name;
-        var targetName = (requestedName !== undefined && requestedName !== roomName) ? requestedName : null;
+          if (baseRev && baseRev !== roomConfigRev(rowsDb[0])) {
+            release();
+            return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试', config_rev: roomConfigRev(rowsDb[0]) });
+          }
+          var existingConfig = parseRoomConfig(rowsDb[0].config);
+          var roomName = rowsDb[0].name;
+          var targetName = (requestedName !== undefined && requestedName !== roomName) ? requestedName : null;
 
-        // config 允许字符串（前端就是这么发的）或对象；解析、scenes 脏键过滤、顶层继承、逐幕合并和
-        // 墙板字段的校验都在 prepareRoomConfig —— 与 POST /rooms 同一个入口，两边口径不会漂。
-        // 校验失败一律 res 返 400，绝不 throw：抛在 MySQL 回调里会被顶层 uncaughtException 吞掉，
-        // 那次请求永远挂着不返回，前端只看到"保存中…"转圈，且这个房间每次保存都稳定复现。
-        var prep = prepareRoomConfig(config, existingConfig);
-        if (prep.error) return res.status(400).json({ error: prep.error });
-        var cfg = prep.cfg;
+          // config 允许字符串（前端就是这么发的）或对象；解析、scenes 脏键过滤、顶层继承、逐幕合并和
+          // 墙板字段的校验都在 prepareRoomConfig —— 与 POST /rooms 同一个入口，两边口径不会漂。
+          // 校验失败一律 res 返 400，绝不 throw：抛在 MySQL 回调里会被顶层 uncaughtException 吞掉，
+          // 那次请求永远挂着不返回，前端只看到"保存中…"转圈，且这个房间每次保存都稳定复现。
+          var prep = prepareRoomConfig(config, existingConfig);
+          if (prep.error) { release(); return res.status(400).json({ error: prep.error }); }
+          var cfg = prep.cfg;
 
-        validateNewPresetRefs(cfg, existingConfig, refErr => {
-          if (refErr) return res.status(refErr.status || 500).json({ error: refErr.message });
-          var newCfgStr = JSON.stringify(cfg);
-          if (targetName) { updates.push('name=?'); values.push(targetName); }
-          updates.push('config=?'); values.push(newCfgStr);
-          values.push(id);
-          var whereRev = baseRev ? ' AND config<=>?' : '';
-          if (baseRev) values.push(rowsDb[0].config);
-          db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?' + whereRev, values, (err, result) => {
-            if (err) {
-              if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
-              return res.status(500).json({ error: err.message });
-            }
-            if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config))) {
-              return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试' });
-            }
-            logAction('update', 'room', { id, name: targetName || roomName });
-            notifyRoomConfigChanged(id, rowsDb[0].config, newCfgStr, 'PUT /rooms');
-            res.json({ success: true, config_rev: roomConfigRev({ config: newCfgStr }) });
+          validateNewPresetRefs(cfg, existingConfig, refErr => {
+            if (refErr) { release(); return res.status(refErr.status || 500).json({ error: refErr.message }); }
+            var newCfgStr = JSON.stringify(cfg);
+            if (targetName) { updates.push('name=?'); values.push(targetName); }
+            updates.push('config=?'); values.push(newCfgStr);
+            values.push(id);
+            var whereRev = baseRev ? ' AND config<=>?' : '';
+            if (baseRev) values.push(rowsDb[0].config);
+            db.query('UPDATE rooms SET ' + updates.join(',') + ' WHERE id=?' + whereRev, values, (err, result) => {
+              if (err) {
+                release();
+                if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: '该客户下已存在同名房间' });
+                return res.status(500).json({ error: err.message });
+              }
+              if (!result || (result.affectedRows !== 1 && !(result.affectedRows === 0 && !targetName && newCfgStr === rowsDb[0].config))) {
+                release();
+                return res.status(409).json({ error: '配置已被其他页面更新，请刷新后重试' });
+              }
+              logAction('update', 'room', { id, name: targetName || roomName });
+              notifyRoomConfigChanged(id, rowsDb[0].config, newCfgStr, 'PUT /rooms');
+              res.json({ success: true, config_rev: roomConfigRev({ config: newCfgStr }) });
+              scheduleLogoGc(id);
+              release();
+            });
           });
         });
       });
