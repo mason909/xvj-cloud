@@ -1644,6 +1644,7 @@ const PAD_BIND_LOCK_MS = 10 * 60 * 1000;
 const PAD_KEY_RE = /^[A-Za-z0-9:._-]{8,64}$/;
 const PAD_CODE_RE = /^[A-F0-9]{8}$/;
 const PAD_TOKEN_RE = /^[A-Fa-f0-9]{32,128}$/;
+const PAD_OTA_STATES = ['idle', 'waiting', 'downloading', 'verifying', 'ready', 'installing', 'installed', 'failed'];
 const padPairCodes = new Map();               // room_id → { hash, exp }
 const padPairTails = new Map();               // room_id → 配对码生成队列，保证响应顺序与 Map 写入一致
 const padBindFails = new Map();               // 来源 IP → { n, at }
@@ -1699,7 +1700,23 @@ function padPublicView(row, now) {
     bound_at: row.bound_at,
     last_seen: row.last_seen,
     last_ip: row.last_ip || '',
+    app_version: row.app_version || '',
+    app_version_code: Number(row.app_version_code) || 0,
     online: padOnline(row.last_seen, now)
+  };
+}
+function padOtaView(row) {
+  var enabled = !!row.ota_enabled && !!row.ota_version_id;
+  return {
+    enabled: enabled,
+    version_id: row.ota_version_id || null,
+    version: row.ota_version || '',
+    version_code: Number(row.ota_version_code) || 0,
+    md5: row.ota_md5 || '',
+    url: enabled && row.ota_filepath ? APK_DOWNLOAD_BASE + row.ota_filepath : '',
+    state: row.ota_state || '',
+    message: row.ota_message || '',
+    updated_at: row.ota_updated_at
   };
 }
 function padDeviceBrief(row) {
@@ -1798,7 +1815,17 @@ app.post('/api/pad/heartbeat', (req, res) => {
   var token = padTokenOf(req);
   if (!token) return res.status(401).json({ error: '缺少 PAD token', code: 'PAD_UNAUTHORIZED' });
   var now = Date.now();
-  db.query('SELECT p.*, r.name AS room_name, r.store_name AS store_name FROM room_pads p LEFT JOIN rooms r ON r.id = p.room_id WHERE p.token_hash = ? LIMIT 1',
+  var body = req.body || {};
+  if (body.version_code !== undefined && (!/^\d+$/.test(String(body.version_code)) || Number(body.version_code) < 0 || Number(body.version_code) > 2147483647)) {
+    return res.status(400).json({ error: 'version_code 必须是 0~2147483647 的整数', code: 'BAD_VERSION' });
+  }
+  var appVersion, appVersionCode, otaState, otaMessage;
+  db.query(`SELECT p.*, r.name AS room_name, r.store_name AS store_name,
+      v.version AS ota_version, v.version_code AS ota_version_code, v.filepath AS ota_filepath, v.md5 AS ota_md5
+    FROM room_pads p
+    LEFT JOIN rooms r ON r.id = p.room_id
+    LEFT JOIN pad_apk_versions v ON v.id = p.ota_version_id
+    WHERE p.token_hash = ? LIMIT 1`,
     [padTokenHash(token)], function (err, rows) {
       if (err) return res.status(500).json({ error: err.message });
       var pad = rows && rows[0];
@@ -1806,8 +1833,21 @@ app.post('/api/pad/heartbeat', (req, res) => {
       if (!pad.room_id || pad.room_name == null) {
         return res.status(409).json({ error: 'PAD 所属房间已不存在，请重新配对', code: 'PAD_ROOM_GONE' });
       }
+      appVersion = body.version_name === undefined ? (pad.app_version || '') : clampStr(body.version_name, 50);
+      appVersionCode = body.version_code === undefined ? (Number(pad.app_version_code) || 0) : Number(body.version_code);
+      otaState = body.ota_state === undefined ? '' : String(body.ota_state || '');
+      if (otaState && PAD_OTA_STATES.indexOf(otaState) === -1) otaState = '';
+      otaMessage = body.ota_state === undefined ? '' : clampStr(body.ota_message, 255);
       var ip = loginSource(req);
-      db.query('UPDATE room_pads SET last_seen = NOW(), last_ip = ? WHERE id = ?', [ip, pad.id], function (errU) {
+      var heartbeatSql = 'UPDATE room_pads SET last_seen = NOW(), last_ip = ?, app_version = ?, app_version_code = ?';
+      var heartbeatArgs = [ip, appVersion, appVersionCode];
+      if (otaState) {
+        heartbeatSql += ', ota_state = ?, ota_message = ?, ota_updated_at = NOW()';
+        heartbeatArgs.push(otaState, otaMessage);
+      }
+      heartbeatSql += ' WHERE id = ?';
+      heartbeatArgs.push(pad.id);
+      db.query(heartbeatSql, heartbeatArgs, function (errU) {
         if (errU) return res.status(500).json({ error: errU.message });
         padRoomDevice(pad.room_id, function (errD, dev) {
           if (errD) return res.status(500).json({ error: errD.message });
@@ -1817,9 +1857,10 @@ app.post('/api/pad/heartbeat', (req, res) => {
           }
           res.json({
             success: true,
-            pad: { id: pad.id, name: pad.name, bound_at: pad.bound_at },
+            pad: { id: pad.id, name: pad.name, bound_at: pad.bound_at, version_name: appVersion, version_code: appVersionCode },
             room: { id: pad.room_id, name: pad.room_name, store_name: pad.store_name },
             device: padDeviceBrief(dev),
+            ota: padOtaView(pad),
             server_time: new Date(now).toISOString()
           });
         });
@@ -4946,7 +4987,11 @@ app.get('/api/rooms/:id/pad', requireAuth, (req, res) => {
   db.query('SELECT id, name, store_name FROM rooms WHERE id = ? LIMIT 1', [id], function (err, rooms) {
     if (err) return res.status(500).json({ error: err.message });
     if (!rooms || !rooms.length) return res.status(404).json({ error: '房间不存在' });
-    db.query('SELECT id, room_id, device_id, name, bound_at, last_seen, last_ip FROM room_pads WHERE room_id = ? LIMIT 1', [id], function (err2, rows) {
+    db.query(`SELECT p.id, p.room_id, p.device_id, p.name, p.bound_at, p.last_seen, p.last_ip,
+        p.app_version, p.app_version_code, p.ota_enabled, p.ota_version_id, p.ota_state, p.ota_message, p.ota_updated_at,
+        v.version AS ota_version, v.version_code AS ota_version_code, v.filepath AS ota_filepath, v.md5 AS ota_md5
+      FROM room_pads p LEFT JOIN pad_apk_versions v ON v.id = p.ota_version_id
+      WHERE p.room_id = ? LIMIT 1`, [id], function (err2, rows) {
       if (err2) return res.status(500).json({ error: err2.message });
       var pad = rows && rows[0];
       var pc = padPairCodes.get(id);
@@ -4957,6 +5002,7 @@ app.get('/api/rooms/:id/pad', requireAuth, (req, res) => {
           bound: !!pad,
           pad: padPublicView(pad, now),
           device: padDeviceBrief(dev),
+          ota: pad ? padOtaView(pad) : null,
           pending_pair: pending,
           server_time: new Date(now).toISOString()
         });
@@ -4967,6 +5013,37 @@ app.get('/api/rooms/:id/pad', requireAuth, (req, res) => {
         reply(dev);
       });
     });
+  });
+});
+
+// 【S-16d】本房 PAD OTA 目标；不自动安装，PAD 下载校验后由用户在系统安装器确认。
+app.put('/api/rooms/:id/pad/ota', requireAuth, (req, res) => {
+  var id = req.params.id;
+  var body = req.body || {};
+  if (typeof body.enabled !== 'boolean') return res.status(400).json({ error: 'enabled 必须是布尔值' });
+  var versionId = body.version_id == null || body.version_id === '' ? null : Number(body.version_id);
+  if (versionId !== null && (!Number.isInteger(versionId) || versionId < 1)) {
+    return res.status(400).json({ error: 'version_id 不合法' });
+  }
+  if (body.enabled && !versionId) return res.status(400).json({ error: '开启 OTA 前必须选择目标版本' });
+  withTransaction(async conn => {
+    const rooms = await queryConnection(conn, 'SELECT id FROM rooms WHERE id = ? FOR UPDATE', [id]);
+    if (!rooms.length) return { status: 404, error: '房间不存在' };
+    const pads = await queryConnection(conn, 'SELECT id FROM room_pads WHERE room_id = ? FOR UPDATE', [id]);
+    if (!pads.length) return { status: 409, error: '本房还没有绑定 PAD' };
+    if (versionId !== null) {
+      const versions = await queryConnection(conn, 'SELECT id FROM pad_apk_versions WHERE id = ?', [versionId]);
+      if (!versions.length) return { status: 404, error: 'PAD 目标版本不存在' };
+    }
+    await queryConnection(conn,
+      'UPDATE room_pads SET ota_enabled = ?, ota_version_id = ?, ota_state = ?, ota_message = ?, ota_updated_at = NOW() WHERE id = ?',
+      [body.enabled ? 1 : 0, versionId, body.enabled ? 'waiting' : 'idle', '', pads[0].id]);
+    return { success: true };
+  }, (err, result) => {
+    if (err) return res.status(err.status || 500).json({ error: err.message });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    logAction('configure', 'pad_ota', { room_id: id, enabled: body.enabled, version_id: versionId });
+    res.json(result);
   });
 });
 
@@ -5288,6 +5365,20 @@ function initDatabase() {
         id TINYINT PRIMARY KEY
       )
     `),
+    ddl(`
+      CREATE TABLE IF NOT EXISTS pad_apk_versions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        version VARCHAR(50) NOT NULL,
+        version_code INT NOT NULL,
+        filename VARCHAR(255) NOT NULL,
+        filepath VARCHAR(512) NOT NULL,
+        size INT DEFAULT 0,
+        md5 VARCHAR(32) DEFAULT NULL,
+        changelog TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY unique_pad_version_code (version_code)
+      )
+    `),
     // 旧库补列（MySQL 8 无 ADD COLUMN IF NOT EXISTS，靠 1060 错误码幂等）
     ddl("ALTER TABLE apk_versions ADD COLUMN md5 VARCHAR(32) DEFAULT NULL", true),
     ddl(`
@@ -5313,12 +5404,27 @@ function initDatabase() {
         bound_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         last_seen DATETIME DEFAULT NULL,
         last_ip VARCHAR(45) DEFAULT NULL,
+        app_version VARCHAR(50) DEFAULT '',
+        app_version_code INT DEFAULT 0,
+        ota_enabled TINYINT(1) DEFAULT 0,
+        ota_version_id INT DEFAULT NULL,
+        ota_state VARCHAR(20) DEFAULT '',
+        ota_message VARCHAR(255) DEFAULT '',
+        ota_updated_at DATETIME DEFAULT NULL,
         UNIQUE KEY unique_room_pad (room_id),
         UNIQUE KEY unique_pad_key (pad_key),
         UNIQUE KEY unique_pad_token (token_hash)
       )
     `)
-  ]).then(() => new Promise((resolve, reject) => {
+  ]).then(() => Promise.all([
+    ddl("ALTER TABLE room_pads ADD COLUMN app_version VARCHAR(50) DEFAULT ''", true),
+    ddl('ALTER TABLE room_pads ADD COLUMN app_version_code INT DEFAULT 0', true),
+    ddl('ALTER TABLE room_pads ADD COLUMN ota_enabled TINYINT(1) DEFAULT 0', true),
+    ddl('ALTER TABLE room_pads ADD COLUMN ota_version_id INT DEFAULT NULL', true),
+    ddl("ALTER TABLE room_pads ADD COLUMN ota_state VARCHAR(20) DEFAULT ''", true),
+    ddl("ALTER TABLE room_pads ADD COLUMN ota_message VARCHAR(255) DEFAULT ''", true),
+    ddl('ALTER TABLE room_pads ADD COLUMN ota_updated_at DATETIME DEFAULT NULL', true)
+  ])).then(() => new Promise((resolve, reject) => {
     db.query('INSERT IGNORE INTO apk_version_state (id) VALUES (1)', err => err ? reject(err) : resolve());
   })).then(() => Promise.all([
     ensureDbIndex('apk_versions', 'unique_version_code', 'version_code', true),
@@ -5393,7 +5499,80 @@ function apkCrc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-async function validateApkFile(fullPath) {
+function parseApkManifest(buf) {
+  const STRING_POOL = 0x0001, START_ELEMENT = 0x0102;
+  if (buf.length < 28 || buf.readUInt16LE(0) !== 0x0003 || buf.readUInt16LE(8) !== STRING_POOL) return null;
+  const poolSize = buf.readUInt32LE(12), poolHeader = buf.readUInt16LE(10);
+  const stringCount = buf.readUInt32LE(16), stringsStart = buf.readUInt32LE(28);
+  const utf8 = (buf.readUInt32LE(24) & 0x100) !== 0;
+  if (poolSize < 28 || 8 + poolSize > buf.length || stringCount > 100000) return null;
+  const strings = new Array(stringCount);
+  const stringAt = offset => {
+    if (offset < 0 || offset >= buf.length) return null;
+    const first = buf[offset];
+    let length, start;
+    if (first >= 0x80) {
+      if (offset + 1 >= buf.length) return null;
+      length = ((first & 0x7f) << 8) | buf[offset + 1];
+      start = offset + 2;
+    } else {
+      length = first;
+      start = offset + 1;
+    }
+    return { length, start };
+  };
+  for (let i = 0; i < stringCount; i++) {
+    const slot = 8 + poolHeader + i * 4;
+    if (slot + 4 > 8 + poolSize) return null;
+    const offset = 8 + stringsStart + buf.readUInt32LE(slot);
+    if (utf8) {
+      const chars = stringAt(offset);
+      if (!chars) return null;
+      const bytes = stringAt(chars.start);
+      if (!bytes || bytes.start + bytes.length > buf.length) return null;
+      strings[i] = buf.subarray(bytes.start, bytes.start + bytes.length).toString('utf8');
+    } else {
+      if (offset + 2 > buf.length) return null;
+      const first = buf.readUInt16LE(offset);
+      const longLength = first >= 0x8000;
+      if (longLength && offset + 4 > buf.length) return null;
+      const length = longLength ? ((first & 0x7fff) << 16) | buf.readUInt16LE(offset + 2) : first;
+      const start = offset + (longLength ? 4 : 2);
+      if (start + length * 2 > buf.length) return null;
+      strings[i] = buf.subarray(start, start + length * 2).toString('utf16le');
+    }
+  }
+  let p = 8 + poolSize;
+  while (p + 16 <= buf.length) {
+    const type = buf.readUInt16LE(p), size = buf.readUInt32LE(p + 4);
+    if (size < 16 || p + size > buf.length) return null;
+    if (type === START_ELEMENT) {
+      const nameIndex = buf.readUInt32LE(p + 20);
+      if (strings[nameIndex] !== 'manifest') return null;
+      const attrStart = buf.readUInt16LE(p + 24), attrSize = buf.readUInt16LE(p + 26), attrCount = buf.readUInt16LE(p + 28);
+      if (attrSize < 20 || 16 + attrStart + attrSize * attrCount > size) return null;
+      const attrs = {};
+      for (let i = 0; i < attrCount; i++) {
+        const o = p + 16 + attrStart + i * attrSize;
+        const name = strings[buf.readUInt32LE(o + 4)];
+        const dataType = buf[o + 15], data = buf.readUInt32LE(o + 16);
+        if (name === 'package' || name === 'versionName') {
+          if (dataType !== 0x03 || data >= strings.length) return null;
+          attrs[name] = strings[data];
+        } else if (name === 'versionCode') {
+          if (dataType !== 0x10 && dataType !== 0x11) return null;
+          attrs[name] = data;
+        }
+      }
+      return typeof attrs.package === 'string' && typeof attrs.versionName === 'string' && attrs.versionCode > 0
+        ? { packageName: attrs.package, versionName: attrs.versionName, versionCode: attrs.versionCode } : null;
+    }
+    p += size;
+  }
+  return null;
+}
+
+async function validateApkFile(fullPath, withMetadata = false) {
   const handle = await fs.promises.open(fullPath, 'r');
   const readAt = async (size, position) => {
     const buffer = Buffer.alloc(size);
@@ -5453,7 +5632,9 @@ async function validateApkFile(fullPath) {
     let content;
     try { content = manifest.method === 8 ? zlib.inflateRawSync(compressed, {maxOutputLength: 64 * 1024 * 1024}) : compressed; }
     catch (e) { return false; }
-    return content.length === manifest.size && apkCrc32(content) === manifest.crc;
+    if (content.length !== manifest.size || apkCrc32(content) !== manifest.crc) return false;
+    if (!withMetadata) return true;
+    return parseApkManifest(content);
   } finally {
     await handle.close();
   }
@@ -5556,6 +5737,53 @@ const uploadApk = (req, res, next) => upload.single('apk')(req, res, err => {
   if (!err) return next();
   if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'APK 文件不能超过 200MB' });
   res.status(400).json({ error: err.message || '上传失败' });
+});
+
+app.get('/api/pad-versions', (req, res) => {
+  db.query('SELECT id, version, version_code, filename, size, md5, changelog, created_at FROM pad_apk_versions ORDER BY version_code DESC', (err, rows) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json({ success: true, versions: rows || [] });
+  });
+});
+
+app.post('/api/pad-versions/upload', uploadApk, async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '请选择 PAD APK' });
+  const failUpload = (status, error) => {
+    safeUnlink(req.file.path);
+    return res.status(status).json({ error });
+  };
+  const version = typeof req.body.version === 'string' ? req.body.version.trim() : '';
+  const versionCode = String(req.body.version_code == null ? '' : req.body.version_code);
+  const changelog = typeof req.body.changelog === 'string' ? req.body.changelog : '';
+  if (!version || version.length > 50) return failUpload(400, 'version 必填且不能超过 50 个字符');
+  if (!/^\d+$/.test(versionCode) || Number(versionCode) < 1 || Number(versionCode) > 2147483647) {
+    return failUpload(400, 'version_code 必须是 1~2147483647 的整数');
+  }
+  if (Buffer.byteLength(changelog, 'utf8') > 65535) return failUpload(400, '更新日志不能超过 65535 字节');
+  let metadata;
+  try { metadata = await validateApkFile(req.file.path, true); } catch (e) {}
+  if (!metadata) return failUpload(400, '上传内容不是完整有效的 APK 文件');
+  if (metadata.packageName !== 'com.xvj.pad') return failUpload(400, '这不是 XVJ PAD 安装包');
+  if (metadata.versionCode !== Number(versionCode) || metadata.versionName !== version) {
+    return failUpload(400, '版本名或构建号与 APK 内的实际值不一致');
+  }
+  let md5;
+  try { md5 = await fileMd5(req.file.path); } catch (e) { return failUpload(500, '计算 PAD APK MD5 失败'); }
+  const filepath = '/apk/' + req.file.filename;
+  withTransaction(async conn => {
+    const dups = await queryConnection(conn, 'SELECT id, version FROM pad_apk_versions WHERE version_code = ?', [Number(versionCode)]);
+    if (dups.length) return { status: 409, error: 'PAD 构建号 ' + Number(versionCode) + ' 已存在' };
+    const inserted = await queryConnection(conn,
+      'INSERT INTO pad_apk_versions (version, version_code, filename, filepath, size, md5, changelog) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [version, Number(versionCode), req.file.filename, filepath, req.file.size, md5, changelog]);
+    return { success: true, id: inserted.insertId, md5 };
+  }, (err, result) => {
+    if (err && err.code === 'ER_DUP_ENTRY') return failUpload(409, 'PAD 构建号刚刚已被占用');
+    if (err) return failUpload(err.status || 500, err.message);
+    if (result.error) return failUpload(result.status, result.error);
+    logAction('upload', 'pad_apk_version', { id: result.id, version, version_code: Number(versionCode), md5: result.md5 });
+    res.json(result);
+  });
 });
 
 // 【S-12c】 上传 APK 新版本（版本号唯一，最新版迁移与插入同事务）

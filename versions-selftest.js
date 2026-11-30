@@ -89,6 +89,45 @@ async function invoke(route, req) {
     end.writeUInt32LE(central.length + name.length, 12); end.writeUInt32LE(directoryOffset, 16);
     return Buffer.concat([local, name, data, central, name, end]);
   }
+  function makeAxml(packageName, versionName, versionCode, utf8 = true) {
+    const strings = ['manifest', 'package', packageName, 'versionCode', 'versionName', versionName];
+    const encoded = strings.map(s => {
+      if (!utf8) return { length: s.length, data: Buffer.from(s, 'utf16le') };
+      const bytes = Buffer.from(s, 'utf8');
+      return { data: Buffer.concat([Buffer.from([bytes.length, bytes.length]), bytes, Buffer.from([0])]) };
+    });
+    const offsets = [];
+    let cursor = 28 + strings.length * 4;
+    for (const item of encoded) { offsets.push(cursor); cursor += utf8 ? item.data.length : 2 + item.data.length; }
+    while (cursor % 4) { cursor++; }
+    const pool = Buffer.alloc(cursor);
+    pool.writeUInt16LE(1, 0); pool.writeUInt16LE(28, 2); pool.writeUInt32LE(cursor, 4);
+    pool.writeUInt32LE(strings.length, 8); pool.writeUInt32LE(utf8 ? 0x100 : 0, 16); pool.writeUInt32LE(28 + strings.length * 4, 20);
+    offsets.forEach((offset, i) => pool.writeUInt32LE(offset - (28 + strings.length * 4), 28 + i * 4));
+    let dataAt = 28 + strings.length * 4;
+    for (const item of encoded) {
+      if (utf8) item.data.copy(pool, dataAt);
+      else { pool.writeUInt16LE(item.length, dataAt); item.data.copy(pool, dataAt + 2); }
+      dataAt += utf8 ? item.data.length : 2 + item.data.length;
+    }
+    const attrs = [
+      [1, 0x03, 2], [3, 0x10, versionCode], [4, 0x03, 5]
+    ];
+    const startSize = 36 + attrs.length * 20, endSize = 24;
+    const chunk = Buffer.alloc(startSize + endSize);
+    chunk.writeUInt16LE(0x0102, 0); chunk.writeUInt16LE(16, 2); chunk.writeUInt32LE(startSize, 4);
+    chunk.writeUInt32LE(0xffffffff, 16); chunk.writeUInt32LE(0, 20);
+    chunk.writeUInt16LE(20, 24); chunk.writeUInt16LE(20, 26); chunk.writeUInt16LE(attrs.length, 28);
+    attrs.forEach(([name, type, value], i) => {
+      const o = 36 + i * 20;
+      chunk.writeUInt32LE(0xffffffff, o); chunk.writeUInt32LE(name, o + 4); chunk.writeUInt32LE(0xffffffff, o + 8);
+      chunk.writeUInt16LE(8, o + 12); chunk[o + 15] = type; chunk.writeUInt32LE(value, o + 16);
+    });
+    chunk.writeUInt16LE(0x0103, startSize); chunk.writeUInt16LE(16, startSize + 2); chunk.writeUInt32LE(endSize, startSize + 4);
+    chunk.writeUInt32LE(0xffffffff, startSize + 16); chunk.writeUInt32LE(0, startSize + 20);
+    const header = Buffer.alloc(8); header.writeUInt16LE(3, 0); header.writeUInt16LE(8, 2); header.writeUInt32LE(8 + pool.length + chunk.length, 4);
+    return Buffer.concat([header, pool, chunk]);
+  }
   const zip = makeApk(Buffer.from('<manifest package="xvj.test"/>'));
   const emptyZip = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(18), Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.alloc(18)]);
   const validPath = path.join(tmp, 'valid.apk');
@@ -101,6 +140,8 @@ async function invoke(route, req) {
   const badComment = Buffer.from(zip); badComment[badComment.length - 2] = 1; fs.writeFileSync(badCommentPath, badComment);
   const badCrcPath = path.join(tmp, 'crc.apk'); const badCrc = Buffer.from(zip); badCrc[badCrc.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 16] ^= 1; fs.writeFileSync(badCrcPath, badCrc);
   const storedPath = path.join(tmp, 'stored.apk'); fs.writeFileSync(storedPath, makeApk(Buffer.from('<manifest package="xvj.stored"/>'), 0));
+  const padMetaPath = path.join(tmp, 'pad-meta.apk'); fs.writeFileSync(padMetaPath, makeApk(makeAxml('com.xvj.pad', '0.1.18', 18)));
+  const padMetaUtf16Path = path.join(tmp, 'pad-meta-utf16.apk'); fs.writeFileSync(padMetaUtf16Path, makeApk(makeAxml('com.xvj.pad', '0.1.18', 18, false)));
 
   console.log('安装包与上传配置');
   {
@@ -113,6 +154,13 @@ async function invoke(route, req) {
     eq('错误注释长度拒绝', await api.validateApkFile(badCommentPath), false);
     eq('Manifest CRC 损坏拒绝', await api.validateApkFile(badCrcPath), false);
     eq('未压缩 Manifest 合法 APK 通过', await api.validateApkFile(storedPath), true);
+    eq('PAD APK 读出真实包名与版本', await api.validateApkFile(padMetaPath, true), {
+      packageName: 'com.xvj.pad', versionName: '0.1.18', versionCode: 18
+    });
+    eq('UTF-16 字符串池同样读出 PAD 版本', await api.validateApkFile(padMetaUtf16Path, true), {
+      packageName: 'com.xvj.pad', versionName: '0.1.18', versionCode: 18
+    });
+    eq('非 AXML Manifest 不冒充版本元数据', await api.validateApkFile(validPath, true), null);
     eq('路径穿越拒绝', api.apkLocalPath('/apk/../../server.js'), null);
     eq('非 APK 扩展名拒绝', api.apkLocalPath('/apk/x.txt'), null);
     let names = [], filterError;

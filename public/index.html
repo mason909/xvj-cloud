@@ -317,6 +317,13 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .pad-warn{color:#f5a623;font-size:var(--fs-meta);margin-top:8px}
 .pad-err{color:#e94560;font-size:var(--fs-meta);margin-top:8px}
 .pad-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.pad-ota{margin-top:14px;padding-top:12px;border-top:1px solid #3a3a3a}
+.pad-ota-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:#ddd;font-size:var(--fs-dense)}
+.pad-ota-row input[type=text],.pad-ota-row input[type=number],.pad-ota-row select{min-height:var(--tap);background:#222;color:#ddd;border:1px solid #3a3a3a;border-radius:4px;padding:5px 8px;font:inherit;min-width:0}
+.pad-ota-row input[type=checkbox]{width:18px;height:18px;accent-color:#e94560}
+.pad-ota-title{color:#eee;font-weight:bold;font-size:var(--fs-dense)}
+.pad-upload{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.pad-upload input[type=text],.pad-upload input[type=number]{width:130px;min-height:var(--tap);background:#222;color:#ddd;border:1px solid #3a3a3a;border-radius:4px;padding:5px 8px;font:inherit}
 /* ===== 墙板配置表（工作台「墙板配置」模式）===== */
 /* 码值表要一眼看全每格学过没有，所以是一张 30 行的表，不是散在文件夹列表里的控件 */
 .wp-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#252525;border:1px solid #333;border-radius:6px;padding:8px 10px;margin-top:10px}
@@ -5196,6 +5203,12 @@ function renderLogoEditor() {
 var _padPoll = null;
 var _padPollMs = 3000;
 var _padBusy = false;
+var _padLoadSeq = 0;
+var _padIdle = Promise.resolve();
+var _padVersions = [];
+var _padVersionsLoaded = false;
+var _padVersionsBusy = false;
+var _padOtaBusy = false;
 
 function _padStopPoll() {
     if (_padPoll) { clearInterval(_padPoll); _padPoll = null; }
@@ -5215,34 +5228,59 @@ function _padBegin() {
         s._pad = { roomId: s.rf, loading: true, bound: false, pad: null, device: null, pending: null, pair: null, err: '' };
     }
     _padLoad(true);
+    if (!_padVersionsLoaded) _padVersionsLoad();
     _padStartPoll();
+}
+
+async function _padVersionsLoad(force) {
+    if (_padVersionsBusy || (_padVersionsLoaded && !force)) return;
+    _padVersionsBusy = true;
+    try {
+        var d = await apiGet('/api/pad-versions');
+        _padVersions = asList(d.versions);
+        _padVersionsLoaded = true;
+    } catch (e) {
+        _padVersionsLoaded = false;
+        if (s._pad && s._pad.roomId === s.rf) s._pad.err = '读取 PAD 版本失败: ' + e.message;
+        return false;
+    } finally {
+        _padVersionsBusy = false;
+        if (s._padMode && s.rf) _padPaint();
+    }
+    return true;
 }
 
 async function _padLoad(silent) {
     var roomId = s.rf;
     if (!roomId || !s._padMode || _padBusy) return;
+    var loadSeq = ++_padLoadSeq;
     _padBusy = true;
+    var releaseIdle;
+    _padIdle = new Promise(function (resolve) { releaseIdle = resolve; });
     if (!s._pad || s._pad.roomId !== roomId) s._pad = { roomId: roomId, loading: true };
     var sigBefore = _padSig();
     try {
         var d = await apiGet('/api/rooms/' + encodeURIComponent(roomId) + '/pad');
-        if (roomId !== s.rf || !s._padMode) return;
+        if (loadSeq !== _padLoadSeq || roomId !== s.rf || !s._padMode) return;
         if (!s._pad || s._pad.roomId !== roomId) s._pad = { roomId: roomId };
         s._pad.loading = false;
         s._pad.bound = !!d.bound;
         s._pad.pad = d.pad || null;
         s._pad.device = d.device || null;
+        s._pad.ota = d.ota || null;
         s._pad.pending = d.pending_pair || null;
         s._pad.err = '';
         if (s._pad.bound) s._pad.pair = null;   // 已绑上就不再显示配对码
+        if (s._pad.bound && !_padVersionsLoaded) _padVersionsLoad();
     } catch (e) {
-        if (s._pad && s._pad.roomId === roomId) {
+        if (loadSeq === _padLoadSeq && s._pad && s._pad.roomId === roomId) {
             s._pad.loading = false;
             s._pad.err = '读取 PAD 状态失败: ' + e.message;
         }
     } finally {
         _padBusy = false;
-        if (roomId === s.rf && s._padMode) {
+        releaseIdle();
+        if (loadSeq === _padLoadSeq && roomId === s.rf && s._padMode) {
             // 内容没变就不整块重画：配对码要能被选中复制，3 秒一次 innerHTML 会一直打断选区
             if (_padSig() !== sigBefore) _padPaint(); else _padTick();
         }
@@ -5256,6 +5294,8 @@ function _padSig() {
     var p = st.pad || {}, d = st.device || {};
     return JSON.stringify([
         st.roomId, st.loading ? 1 : 0, !!st.bound, p.id, p.name, !!p.online, p.online ? '' : (p.last_seen || ''),
+        p.app_version, p.app_version_code, st.ota && st.ota.enabled, st.ota && st.ota.version_id,
+        st.ota && st.ota.state, st.ota && st.ota.message,
         d.id, !!d.online, st.pending && st.pending.expires_at, st.pair && st.pair.code, st.err
     ]);
 }
@@ -5270,6 +5310,7 @@ function _padTick() {
 }
 
 function _padPaint() {
+    if (_padOtaBusy) return;
     var wrap = document.getElementById('padWrap');
     if (wrap) wrap.innerHTML = _padHtml();
 }
@@ -5300,6 +5341,37 @@ function _padLeft(exp) {
     return Math.floor(sec / 60) + ':' + (sec % 60 < 10 ? '0' : '') + (sec % 60);
 }
 
+function _padOtaStatus(state) {
+    return {
+        idle: '未开启', waiting: '等待 PAD 检查', downloading: 'PAD 正在下载',
+        verifying: 'PAD 正在校验', ready: '等待用户确认安装', installing: '安装器已打开',
+        installed: 'PAD 已确认安装', failed: 'PAD 升级失败'
+    }[state] || (state ? esc(state) : '暂无状态');
+}
+
+function _padOtaHtml(st, p) {
+    var ota = st.ota || {};
+    var versions = Array.isArray(_padVersions) ? _padVersions : [];
+    var h = '<div class="pad-ota"><div class="pad-ota-title">PAD OTA</div>';
+    h += '<div class="pad-ota-row"><span>自动检查与下载</span>'
+        + '<label><input type="checkbox" id="padOtaEnabled"' + (ota.enabled ? ' checked' : '') + '> 开启</label>'
+        + '<select id="padOtaTarget" aria-label="PAD 目标版本"><option value="">选择目标版本</option>';
+    versions.forEach(function (v) {
+        h += '<option value="' + esc(v.id) + '"' + (String(v.id) === String(ota.version_id || '') ? ' selected' : '') + '>'
+            + esc(v.version || '') + ' · 构建 ' + esc(v.version_code) + '</option>';
+    });
+    h += '</select><button class="btn btn-primary" id="padOtaSave" onclick="padSaveOta()">保存 OTA 设置</button></div>';
+    h += '<div class="pad-ota-row"><span>当前状态</span><span>' + _padOtaStatus(ota.state) + '</span>'
+        + (ota.message ? '<span class="pad-warn">' + esc(ota.message) + '</span>' : '') + '</div>';
+    h += '<div class="pad-note">开启后 PAD 每 15 秒检查目标版本，后台下载并校验 MD5、包名、版本号和签名；最后需要用户在系统安装器点一次“安装”。首次安装 OTA 客户端仍需人工装一次。</div>';
+    h += '<div class="pad-upload"><input type="text" id="padOtaVersion" placeholder="版本名，如 0.1.18" maxlength="50">'
+        + '<input type="number" id="padOtaCode" placeholder="构建号，如 18" min="1" max="2147483647">'
+        + '<input type="file" id="padOtaFile" accept=".apk" aria-label="PAD APK">'
+        + '<button class="btn btn-secondary" id="padOtaUpload" onclick="padUploadOta()">上传 PAD APK</button></div>';
+    h += '<div class="pad-note">PAD 安装包独立于盒子版本库；构建号与 CI 的 GITHUB_RUN_NUMBER 一致。</div></div>';
+    return h;
+}
+
 function _padHtml() {
     var st = (s._pad && s._pad.roomId === s.rf) ? s._pad : null;
     var h = '';
@@ -5323,10 +5395,13 @@ function _padHtml() {
                 ? esc(String(dev.id || '').slice(0, 8)) + (dev.name ? ' · ' + esc(dev.name) : '') + ' · ' + (dev.online ? '在线' : '离线')
                 : '<span class="pad-warn">本房还没有已授权盒子（盒子绑好后心跳会自动跟上）</span>')
             + '</span>';
+        h += '<span class="pad-k">当前版本</span><span class="pad-v">' + esc(p.app_version || '未报到') + '</span>';
+        h += '<span class="pad-k">当前构建号</span><span class="pad-v">' + (Number(p.app_version_code) || 0) + '</span>';
         h += '<span class="pad-k">绑定时间</span><span class="pad-v">' + esc(_padFmt(p.bound_at)) + '</span>';
         h += '<span class="pad-k">最近报到</span><span class="pad-v">' + esc(_padFmt(p.last_seen))
             + (p.last_ip ? ' · ' + esc(p.last_ip) : '') + '</span>';
         h += '</div>';
+        h += _padOtaHtml(st, p);
         h += '<div class="pad-actions"><button class="btn btn-secondary" style="background:#7a2e2e;color:#fff" onclick="padUnbind()">解绑 PAD</button></div>';
         h += '<div class="pad-note">解绑立即吊销 token：PAD 下一次报到（15 秒内）会被拒绝，必须重新配对才能再控本房。'
             + '盒子换代不用解绑——PAD 心跳会自动改认本房当前授权的盒子。</div>';
@@ -5355,6 +5430,71 @@ function _padHtml() {
         + '控制指令走云命令通道；局域网直连盒子、PAD 端配对界面在后续版本接入。</div>';
     h += '</div>';
     return h;
+}
+
+async function padSaveOta() {
+    if (_padOtaBusy || !s.rf || !s._pad) return;
+    var roomId = s.rf;
+    var enabledEl = document.getElementById('padOtaEnabled');
+    var enabled = !!enabledEl && enabledEl.checked;
+    var versionId = document.getElementById('padOtaTarget').value;
+    if (enabled && !versionId) { s._pad.err = '开启 OTA 前请选择目标版本'; _padPaint(); return; }
+    _padOtaBusy = true;
+    _padStopPoll();
+    _padLoadSeq++;
+    var btn = document.getElementById('padOtaSave');
+    if (btn) btn.disabled = true;
+    try {
+        if (_padBusy) await _padIdle;
+        await apiCall('/api/rooms/' + encodeURIComponent(roomId) + '/pad/ota', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: enabled, version_id: versionId || null })
+        });
+        if (s._pad && s._pad.roomId === roomId) s._pad.err = '';
+        await _padLoad(true);
+    } catch (e) {
+        if (s._pad && s._pad.roomId === roomId) s._pad.err = '保存 OTA 设置失败: ' + e.message;
+    } finally {
+        _padOtaBusy = false;
+        if (btn) btn.disabled = false;
+        _padPaint();
+        if (s.p === 'devices' && s._padMode && s.rf) _padStartPoll();
+    }
+}
+
+async function padUploadOta() {
+    if (_padOtaBusy || !s.rf || !s._pad) return;
+    var roomId = s.rf;
+    var version = document.getElementById('padOtaVersion').value.trim();
+    var code = document.getElementById('padOtaCode').value.trim();
+    var file = document.getElementById('padOtaFile').files[0];
+    if (!version || !/^\d+$/.test(code) || Number(code) < 1 || Number(code) > 2147483647 || !file) {
+        s._pad.err = '请填写版本名、构建号并选择 PAD APK'; _padPaint(); return;
+    }
+    var fd = new FormData();
+    fd.append('apk', file);
+    fd.append('version', version);
+    fd.append('version_code', code);
+    _padOtaBusy = true;
+    _padStopPoll();
+    _padLoadSeq++;
+    var btn = document.getElementById('padOtaUpload');
+    if (btn) { btn.disabled = true; btn.textContent = '上传中…'; }
+    try {
+        if (_padBusy) await _padIdle;
+        await apiCall('/api/pad-versions/upload', { method: 'POST', body: fd });
+        var refreshed = await _padVersionsLoad(true);
+        if (s._pad && s._pad.roomId === roomId) {
+            s._pad.err = refreshed ? '' : 'PAD APK 已上传，但版本列表刷新失败；重新打开 PAD 设置可重试';
+        }
+    } catch (e) {
+        if (s._pad && s._pad.roomId === roomId) s._pad.err = '上传 PAD APK 失败: ' + e.message;
+    } finally {
+        _padOtaBusy = false;
+        if (btn) { btn.disabled = false; btn.textContent = '上传 PAD APK'; }
+        _padPaint();
+        if (s.p === 'devices' && s._padMode && s.rf) _padStartPoll();
+    }
 }
 
 async function padStartPair() {

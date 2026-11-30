@@ -330,7 +330,8 @@ GET / OPTIONS / HEAD 默认开放（设备清单等公开只读接口供设备�
 | 客户 | `GET/POST /api/stores` · `PUT/DELETE /api/stores/:name` |
 | 房间 | `GET/POST /api/rooms` · `GET/PUT/DELETE /api/rooms/:id` · `PUT /api/rooms/:id/windows` |
 | 房间素材 | `GET /api/room-materials-v2/:roomId`（设备清单出口） · `POST /api/rooms/:id/sync` · `DELETE /api/rooms/:roomId/materials/:materialId` |
-| PAD 签权/命令 | `POST /api/pad/bind` · `POST /api/pad/heartbeat` · `POST /api/pad/command`（**免管理凭据，凭配对码/token**，注册在写接口闸门前） · `GET /api/rooms/:id/pad` · `POST /api/rooms/:id/pad/pair` · `DELETE /api/rooms/:id/pad` |
+| PAD 签权/命令 | `POST /api/pad/bind` · `POST /api/pad/heartbeat` · `POST /api/pad/command`（**免管理凭据，凭配对码/token**，注册在写接口闸门前） · `GET /api/rooms/:id/pad` · `POST /api/rooms/:id/pad/pair` · `DELETE /api/rooms/:id/pad` · `PUT /api/rooms/:id/pad/ota` |
+| PAD 版本/OTA | `GET /api/pad-versions` · `POST /api/pad-versions/upload`（管理台鉴权；与盒子 `apk_versions` 完全分开） |
 | 试播 | `POST /api/rooms/:id/preview` · `POST /api/rooms/:id/preview/stop` |
 | 设备 | `GET /api/devices` · `DELETE /api/devices/:id` · `POST /api/devices/:id/block` · `POST /api/devices/:id/command` · `POST /api/devices/:id/authorize` · `POST /api/devices/:id/deauthorize` · `POST /api/devices/:id/bind-room` · `GET /api/unregistered` |
 | 版本/OTA | `GET /api/versions` · `GET /api/version/latest` · `POST /api/versions/upload` · `DELETE /api/versions/:id` · `POST /api/device/version` · `GET /api/device/versions` · `POST /api/devices/:id/push-update` · `POST /api/versions/:id/push-to-all` |
@@ -420,9 +421,10 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 | `folder_notes` | 文件夹备注 |
 | `operation_logs` | 控制台操作审计（`logAction` 写入，**每小时清理 30 天前**） |
 | `device_logs` | 设备日志（MQTT log 主题上报，按设备分区留 2000 条） |
-| `apk_versions` | OTA 包（含 `md5`） |
+| `apk_versions` | 盒子 OTA 包（含 `md5`） |
+| `pad_apk_versions` | PAD OTA 包（构建号唯一；独立于盒子版本库） |
 | `device_versions` | 每台设备实际版本（心跳 upsert） |
-| `room_pads` | PAD 绑定与报到（一房一 PAD、token 哈希、心跳在线状态），见 §6.5 |
+| `room_pads` | PAD 绑定、报到与房间级 OTA 配置（一房一 PAD、token 哈希），见 §6.5 |
 
 > `device_versions` / `device_logs` 写入前都要过 `resolveDeviceId()`：设备自报 id 可能是指纹而非规范 `devices.id`
 > （每次装机都会漂一次），不归一就会写出旁表孤儿行，版本页/日志页按规范 id 查永远查不到。
@@ -896,13 +898,16 @@ PAD 是房间的**瘦客户端执行器**：只拿本房间身份，不碰素材
 | `token_hash` | `sha256('xvj-pad-token:' + token)`，明文只在 bind 响应出现一次 |
 | `device_id` | 报到目标（本房当前授权盒子，心跳时重新解析，换机自动跟上） |
 | `name` / `bound_at` / `last_seen` / `last_ip` | 展示与在线判定（60s 无心跳 = 离线） |
+| `app_version` / `app_version_code` | PAD 心跳自报的当前版本名与构建号 |
+| `ota_enabled` / `ota_version_id` | 本房是否开启 OTA、目标 `pad_apk_versions.id` |
+| `ota_state` / `ota_message` / `ota_updated_at` | PAD 回报的安装进度与错误；普通心跳省略时保留 |
 
 流程：
 
 ```
 工作台「PAD设置」 --POST /api/rooms/:id/pad/pair--> 8 位配对码（10 分钟、一次有效、库里只存哈希）
 PAD --POST /api/pad/bind {code, pad_key, name}--> {token, room, device}（占用冲突回 409）
-PAD --POST /api/pad/heartbeat (Bearer token)--> {room, device}，同时刷新 last_seen/last_ip
+PAD --POST /api/pad/heartbeat {version_name, version_code, ota_state?}--> {room, device, ota}，刷新 last_seen/last_ip 与本房 OTA 目标
 工作台 --DELETE /api/rooms/:id/pad--> 删行即吊销；PAD 下次心跳 401 PAD_REVOKED
 ```
 
@@ -910,6 +915,19 @@ PAD --POST /api/pad/heartbeat (Bearer token)--> {room, device}，同时刷新 la
 - 试错节流：同一来源 10 分钟内 20 次失败即 429（配对码 8 位 hex = 32 bit，配合 TTL 不可枚举）。
 - 已绑定房间再点配对 → 409；同一 `pad_key` 绑别房 → 409，提示先解绑。
 - 删房间级联删 `room_pads` 与未用配对码。token 不随 GET 出服务端（`padPublicView` 只挑公开字段）。
+
+**PAD OTA（2026-11-30）**：
+
+- 工作台「PAD设置」显示心跳自报的当前版本名/构建号，可独立上传 PAD APK、选择房间目标版本、开关 OTA。
+  配置接口为 `PUT /api/rooms/:id/pad/ota {enabled, version_id}`，需要管理台登录；PAD 只通过 token 心跳拿目标。
+- `pad_apk_versions` 与盒子 `apk_versions` 分表，避免全局唯一构建号与 latest 语义互相污染。上传校验 APK/ZIP 结构、解析二进制 AndroidManifest 的真实包名/版本名/构建号，再流式算 MD5；上传值与 APK 内值必须一致。
+- 普通心跳只刷新报到与当前版本，不覆盖 OTA 状态；PAD 显式状态上报同时携带消息（成功也允许空消息）。工作台保存/上传期间停轮询并使旧 GET 失效，避免回包覆盖新设置或清掉文件选择。
+- 版本规则同 CI：`0.1.<run>` / `<run>`，例如 18 = `0.1.18` / `18`。PAD 只升级不降级。
+- 实机无 root/Device Owner，不能真静默；自动检查、下载、校验后打开系统安装器，由用户点一次确认。
+  安装前强制核对 MD5、包名、versionCode、versionName 与固定证书 SHA-256
+  `e4e1d92727b3b149b07b829e65836ce12e416462ce13dda82b8c462969c8e069`。
+- 状态链：`waiting → downloading → verifying → ready → installing → installed`，失败为 `failed`。
+  同一目标不重复弹，失败清提示标记并允许 60 秒后重试。首次升级必须先人工装一版带 OTA 能力的 PAD。
 
 **接入状态（2026-11-28）**：PAD 端已实现配对界面、15s 报到与 `CloudLink` 动作链；本地有 token 即进控制台，心跳失败只打灰「云端」标记，只有 401 `PAD_REVOKED` / 409 `PAD_ROOM_GONE` 才清凭据退回配对。执行链为 `POST /api/pad/command → MQTT → 设备 ack`，不再是本地演算。盒子侧 PAD 名单登记与局域网直连仍待做。
 

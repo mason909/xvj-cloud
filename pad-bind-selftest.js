@@ -17,8 +17,8 @@ const names = ['sha256Hex', 'padCodeHash', 'padTokenHash', 'normalizePadKey', 'n
   'padTokenOf', 'padLastSeenMs', 'padOnline', 'padPublicView', 'padDeviceBrief',
   'padFindPairRoom', 'padBindFail', 'padBindLocked'];
 const sandbox = {};
-new Function('exports', 'crypto', block + '\nObject.assign(exports, {' + names.join(',')
-  + ',padPairCodes:padPairCodes,padBindFails:padBindFails,PAD_ONLINE_MS:PAD_ONLINE_MS,PAD_CODE_TTL_MS:PAD_CODE_TTL_MS,PAD_BIND_MAX_FAILS:PAD_BIND_MAX_FAILS,PAD_BIND_LOCK_MS:PAD_BIND_LOCK_MS});')(sandbox, crypto);
+new Function('exports', 'crypto', 'APK_DOWNLOAD_BASE', block + '\nObject.assign(exports, {' + names.join(',')
+  + ',padPublicView:padPublicView,padOtaView:padOtaView,padPairCodes:padPairCodes,padBindFails:padBindFails,PAD_ONLINE_MS:PAD_ONLINE_MS,PAD_CODE_TTL_MS:PAD_CODE_TTL_MS,PAD_BIND_MAX_FAILS:PAD_BIND_MAX_FAILS,PAD_BIND_LOCK_MS:PAD_BIND_LOCK_MS});')(sandbox, crypto, 'http://pad-test.local');
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -70,8 +70,17 @@ eq('脏值离线', sandbox.padOnline('not-a-date', now), false);
 const row = { id: 'pad_1', name: 'PAD', pad_key: 'secretkey', token_hash: 'secrethash',
   bound_at: '2026-11-25T11:00:00Z', last_seen: new Date(now - 5000), last_ip: '10.0.0.9' };
 const view = sandbox.padPublicView(row, now);
-eq('公开视图无 pad_key/token_hash', Object.keys(view).sort(), ['bound_at', 'id', 'last_ip', 'last_seen', 'name', 'online'].sort());
+eq('公开视图无 pad_key/token_hash', Object.keys(view).sort(),
+  ['app_version', 'app_version_code', 'bound_at', 'id', 'last_ip', 'last_seen', 'name', 'online'].sort());
 eq('公开视图在线', view.online, true);
+eq('PAD 当前版本显示', [view.app_version, view.app_version_code], ['', 0]);
+const ota = sandbox.padOtaView({
+  ota_enabled: 1, ota_version_id: 9, ota_version: '0.1.18', ota_version_code: 18,
+  ota_md5: '0123456789abcdef0123456789abcdef', ota_filepath: '/apk/pad.apk', ota_state: 'ready'
+});
+eq('OTA 目标视图', [ota.enabled, ota.version_id, ota.version_code, ota.url, ota.state],
+  [true, 9, 18, 'http://pad-test.local/apk/pad.apk', 'ready']);
+eq('关闭 OTA 不下发地址', sandbox.padOtaView({ ota_enabled: 0, ota_version_id: 9, ota_filepath: '/apk/pad.apk' }).url, '');
 eq('设备摘要在线', sandbox.padDeviceBrief({ id: 'd1', name: '盒子', status: 'online' }), { id: 'd1', name: '盒子', status: 'online', online: true });
 eq('无设备摘要', sandbox.padDeviceBrief(null), null);
 
@@ -105,6 +114,19 @@ ok('GET 绑定状态要求登录', /app\.get\('\/api\/rooms\/:id\/pad', requireA
 ok('删房间级联 room_pads', src.indexOf('DELETE FROM room_pads WHERE room_id = ?') > 0);
 ok('room_id 唯一（一房一 PAD）', /UNIQUE KEY unique_room_pad \(room_id\)/.test(src));
 ok('pad_key 唯一（一 PAD 一房）', /UNIQUE KEY unique_pad_key \(pad_key\)/.test(src));
+ok('PAD 独立版本表', /CREATE TABLE IF NOT EXISTS pad_apk_versions/.test(src));
+ok('PAD 版本构建号唯一', /UNIQUE KEY unique_pad_version_code \(version_code\)/.test(src));
+ok('PAD 版本上传接口存在', src.indexOf("app.post('/api/pad-versions/upload'") > 0);
+ok('房间 OTA 配置接口存在', src.indexOf("app.put('/api/rooms/:id/pad/ota', requireAuth") > 0);
+ok('心跳接收版本与状态', /body\.version_name[\s\S]*?body\.version_code[\s\S]*?body\.ota_state/.test(src));
+ok('心跳下发 OTA 目标', /ota: padOtaView\(pad\)/.test(src));
+const heartbeat = src.slice(iBeat, src.indexOf("app.get('/api/rooms/:id/pad'", iBeat));
+ok('普通心跳 SQL 不写 OTA 状态', !heartbeatSqlHasOta(heartbeat));
+ok('显式状态心跳才更新 OTA 列', /if \(otaState\) \{\s*heartbeatSql \+= ', ota_state = \?, ota_message = \?, ota_updated_at = NOW\(\)'/.test(heartbeat));
+
+function heartbeatSqlHasOta(text) {
+  return /heartbeatSql = '[^']*\bota_(?:state|message|updated_at)\b/.test(text);
+}
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
