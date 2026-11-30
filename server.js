@@ -4417,7 +4417,7 @@ app.get('/api/room-materials-v2/:roomId', (req, res) => {
                   id: row.id,
                   filename: manifestFilename(row),
                   url: row.url,
-                  thumbnail: resolveUploadPath(row.thumbnail) || '',
+                  thumbnail: resolveUploadPath(row.thumbnail) ? row.thumbnail : '',
                   md5: row.md5 || '',
                   folder: row.folder || row.folder_id || '',   // 预设素材的文件夹列叫 folder_id，不能漏成空串
                   type: row.type || 'video',

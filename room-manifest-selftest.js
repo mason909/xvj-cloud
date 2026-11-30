@@ -44,7 +44,7 @@ function loadManifest(opts) {
     parseRoomConfig: value => JSON.parse(value),
     normalizeFolderMappings: value => value || {},
     manifestFilename: row => row.filename,
-    resolveUploadPath: value => typeof value === 'string' && value.startsWith('/uploads/') && !value.includes('/../') ? value : null,
+    resolveUploadPath: value => typeof value === 'string' && value.startsWith('/uploads/') && !value.includes('/../') ? path.resolve('/safe/root', value) : null,
     uploadSizeBytes: () => 123,
     prefixedFolderKey: (scene, folder) => scene + String(folder).padStart(2, '0'),
     console: { log() {}, error() {}, warn() {} }
