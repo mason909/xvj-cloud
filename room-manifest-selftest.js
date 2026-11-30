@@ -44,6 +44,7 @@ function loadManifest(opts) {
     parseRoomConfig: value => JSON.parse(value),
     normalizeFolderMappings: value => value || {},
     manifestFilename: row => row.filename,
+    resolveUploadPath: value => typeof value === 'string' && value.startsWith('/uploads/') && !value.includes('/../') ? value : null,
     uploadSizeBytes: () => 123,
     prefixedFolderKey: (scene, folder) => scene + String(folder).padStart(2, '0'),
     console: { log() {}, error() {}, warn() {} }
@@ -59,11 +60,15 @@ function loadManifest(opts) {
 
 (async function () {
   console.log('房间素材清单契约');
-  const material = { id: 'm1', filename: 'clip.mp4', url: '/uploads/01/clip.mp4', md5: 'abc', folder: '01', type: 'video' };
+  const material = { id: 'm1', filename: 'clip.mp4', url: '/uploads/01/clip.mp4', thumbnail: '/uploads/01/clip.jpg', md5: 'abc', folder: '01', type: 'video' };
   const normal = loadManifest({ materials: [material] });
   const normalRes = await normal.call();
   eq('正常映射返回可执行清单', normalRes.status, 200);
   eq('正常清单保留素材文件名', normalRes.body.A01[0].filename, 'clip.mp4');
+  eq('素材库缩略图随清单下发', normalRes.body.A01[0].thumbnail, '/uploads/01/clip.jpg');
+
+  const unsafeThumb = loadManifest({ materials: [{ ...material, thumbnail: 'https://example.com/poster.jpg' }] });
+  eq('外链缩略图不下发', (await unsafeThumb.call()).body.A01[0].thumbnail, '');
 
   const partial = loadManifest({ ids: ['m1', 'm2'], materials: [material] });
   const partialRes = await partial.call();
@@ -76,9 +81,10 @@ function loadManifest(opts) {
   eq('全部悬空引用返回 409', allMissingRes.status, 409);
   eq('全部悬空引用不会变成空目录指令', allMissingRes.body.A01, undefined);
 
-  const presetOnly = loadManifest({ ids: ['pm_1'], presets: [{ id: 'pm_1', filename: 'preset.mp4', url: '/uploads/30/preset.mp4', folder_id: '30', type: 'video' }] });
+  const presetOnly = loadManifest({ ids: ['pm_1'], presets: [{ id: 'pm_1', filename: 'preset.mp4', url: '/uploads/30/preset.mp4', thumbnail: '/uploads/30/preset.jpg', folder_id: '30', type: 'video' }] });
   const presetRes = await presetOnly.call();
   eq('预设素材正常参与清单', [presetRes.status, presetRes.body.A01[0].filename], [200, 'preset.mp4']);
+  eq('预设素材缩略图随清单下发', presetRes.body.A01[0].thumbnail, '/uploads/30/preset.jpg');
 
   const dbFail = loadManifest({ materialErr: new Error('db down') });
   eq('素材查询失败仍返回 500', (await dbFail.call()).status, 500);
