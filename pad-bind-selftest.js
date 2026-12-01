@@ -128,5 +128,19 @@ function heartbeatSqlHasOta(text) {
   return /heartbeatSql = '[^']*\bota_(?:state|message|updated_at)\b/.test(text);
 }
 
+// ---- fx kind 白名单与枚举线序门禁 ----
+// 盒子按名字找枚举、按线序取值：漏一个 kind 就整条命令被 400 掉，越界值又直接落到设备枚举表。
+const iCmd = src.indexOf("app.post('/api/pad/command'");
+const cmdHandler = iCmd > 0 ? src.slice(iCmd, src.indexOf('\napp.', iCmd)) : '';
+const allowList = /const PAD_FX_KINDS = \[([^\]]*)\]/.exec(src);
+const fxKinds = (allowList ? allowList[1] : '').split(',').map(s => s.trim().replace(/'/g, '')).filter(Boolean);
+for (const kind of ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR', 'BOUNCE', 'STROBE_COLOR']) {
+  ok('fx 白名单含 ' + kind, fxKinds.includes(kind));
+}
+ok('未知 kind 一律 400', /PAD_FX_KINDS\.indexOf\(fxKind\) === -1/.test(cmdHandler));
+ok('COLOR 与 STROBE_COLOR 共用 0~6 整数门禁',
+  /fxKind === 'COLOR' \|\| fxKind === 'STROBE_COLOR'/.test(cmdHandler) && /Number\.isInteger\(fxValue\)/.test(cmdHandler));
+ok('命令原样透传 kind 与 value', /cmd\.kind = fxKind[\s\S]*?cmd\.value = fxValue/.test(cmdHandler));
+
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
