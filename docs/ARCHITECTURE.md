@@ -495,7 +495,7 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 | `secondary_display` | 副屏（1080/eDP）运行时开关：载荷 `{action:'secondary_display', on:true|false}`（服务端强制布尔）。设备 root 写 `/data/xvj-edp.on` 标记 + `/sys/class/drm/card0-eDP-1/status` + `uevent change`；之后由看护 `xvj-edp-guard.sh` 每 5 秒按标记保持（HWC 会热插拔重探改回 off）。无 root 只记一行拒绝。实际状态随心跳 `secondary_display` 回传，管理台设备卡按它渲染（APK【A-18】） |
 | `apply_material` | 目标屏在播格子的窗口换单只素材，不改 config/rev |
 | `gift_play` | 主副屏各一路 luma-key 解码，按可见 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成；播完或 12s 自动收层 |
-| `fx` | `FxController.apply(..., REMOTE)`，与 DMX 共用状态机；DMX 正持有同一特效时回 `BUSY` |
+| `fx` | `FxController.apply(..., REMOTE)`，与 DMX 共用状态机；DMX 正持有同一特效时回 `BUSY`。`kind` 里的 `COLOR`/`STROBE_COLOR` 是枚举线序，云端强制 0~6 整数；`STROBE_COLOR` 只记闪帧颜色偏好，频闪由 DMX 通道 3 驱动时盒子仍用白帧 |
 | `fx_clear` | `FxController.clearRemote()`；只释放远端特效，DMX 已落地且仍持有的通道保留 |
 | `pause_all` | 所有窗口播放器 `playWhenReady = false`；无播放器回 `OFFLINE` |
 | `resume_all` | 撤远端黑幕并恢复播放器；黑幕被 DMX 持有时回 `BUSY` |
@@ -931,7 +931,7 @@ PAD --POST /api/pad/heartbeat {version_name, version_code, ota_state?}--> {room,
 
 **接入状态（2026-11-28）**：PAD 端已实现配对界面、15s 报到与 `CloudLink` 动作链；本地有 token 即进控制台，心跳失败只打灰「云端」标记，只有 401 `PAD_REVOKED` / 409 `PAD_ROOM_GONE` 才清凭据退回配对。执行链为 `POST /api/pad/command → MQTT → 设备 ack`，不再是本地演算。盒子侧 PAD 名单登记与局域网直连仍待做。
 
-**部署边界**：PAD `COLOR` 0..6 整数校验已实现；是否已部署、最新 CI 与装机状态统一看工作区 [自动状态台账](../../STATUS.md)，本文不复制易变状态。
+**部署边界**：PAD `COLOR` / `STROBE_COLOR` 0..6 整数校验已实现；是否已部署、最新 CI 与装机状态统一看工作区 [自动状态台账](../../STATUS.md)，本文不复制易变状态。
 
 ---
 
