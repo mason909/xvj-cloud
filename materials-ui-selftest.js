@@ -126,6 +126,7 @@ function deferred() {
   eq('房间映射保留分辨率字段', src.includes('resolution: m.resolution'), true);
   eq('房间缩略图使用分辨率角标容器', src.includes("<div class=\"card-pv\">' + t + '</div>"), true);
   eq('分辨率角标定位在缩略图左下角', /\.card-res\{[^}]*left:6px;[^}]*bottom:6px;/.test(src), true);
+  eq('删除与预设按钮盖在缩略图上', /\.card-del\{[^}]*z-index:6/.test(src) && /\.card-preset\{[^}]*z-index:6/.test(src), true);
   eq('结果计数只统计当前文件夹', count.textContent, '显示 3 / 3 个');
   renderApi.setMaterialQuery('ALPHA');
   eq('搜索忽略大小写', [grid.innerHTML.includes('alpha.mp4'), grid.innerHTML.includes('beta.webm'), count.textContent], [true, false, '显示 1 / 3 个']);
