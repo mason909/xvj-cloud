@@ -1,7 +1,7 @@
 // 一次性单测：证明 escJsA 产出的字符串放进内联 handler 的单引号 JS 串里不会被提前闭合。
 // 不用 eval：属性值解码后手工扫描 + 手工按 JS 字面量规则反解析，比较往返是否等值。
 const fs = require('fs');
-const src = fs.readFileSync('public/index.html', 'utf8');
+const src = fs.readFileSync(require('path').join(__dirname, 'public/index.html'), 'utf8');
 const grab = (name) => { const i = src.indexOf('function ' + name + '('); return src.slice(i, src.indexOf('\n}', i) + 2); };
 const env = new Function(grab('esc') + '\n' + grab('escA') + '\n' + grab('escJsA') + '\nreturn {esc, escA, escJsA};')();
 const { esc, escA, escJsA } = env;

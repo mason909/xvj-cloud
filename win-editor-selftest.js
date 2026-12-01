@@ -9,12 +9,13 @@ function grab(name) {
   const j = src.indexOf('\n}\n', i);
   return src.slice(start, j + 2);
 }
-const names = ['_winCacheKey', '_clampWinGeom', '_winClearHistory', '_winHistoryKey', '_winRemember', '_winRestoreHistory', 'undoWin', 'redoWin', 'copyWin', 'pasteWin', '_winLayer', '_winAlign', '_winDistribute', 'selWin', '_cropOf', 'winCanvasMouseMove', 'winCanvasMouseUp', 'cropBoardMouseMove', 'cropBoardMouseUp'];
+const names = ['_winCacheKey', '_clampWinGeom', '_winClearHistory', '_winHistoryKey', '_winRemember', '_winRestoreHistory', 'undoWin', 'redoWin', 'copyWin', 'pasteWin', '_winLayer', '_winAlign', '_winDistribute', 'selWin', '_cropOf', 'winCanvasMouseMove', 'winCanvasMouseUp', 'scheduleCropLiveSync', 'flushCropLiveSync', 'cropBoardMouseMove', 'cropBoardMouseUp'];
 const historyVars = src.match(/^var _winUndo = .*$/m)[0];
 const code = 'var _designW=1920,_designH=1080,_viewX=0,_viewY=0,_viewW=1920,_viewH=1080;\n'
-    + 'var _dragging=null,_cropDrag=null,_canvasScale=1,SNAP_SCREEN_PX=7,_snapGuides={v:[],h:[]};\n'
+    + 'var _dragging=null,_cropDrag=null,_canvasScale=1,SNAP_SCREEN_PX=7,_snapGuides={v:[],h:[]},_cropLiveAt=0,_autoSyncTimer=null,_winSaveTail=Promise.resolve();\n'
     + 'function _paintSnapGuides(){} function _clearSnapGuides(){} function _clearCropSnapGuides(){} function _paintCropGuides(){} function _renderWinRects(){}\n'
     + 'function _setWinCrop(w,c){w.crop=c;if(s._selWin&&s._selWin.id===w.id)s._selWin.crop=Object.assign({},c);}\n'
+    + 'function saveWindows(live){box.sync=(box.sync||0)+1;box.live=live;}\n'
     + 'function autoSyncWinConfig(){box.sync=(box.sync||0)+1;}\n'
     + historyVars + '\n' + names.map(grab).join('\n');
 let pass = 0, fail = 0;
@@ -32,7 +33,7 @@ s._selWin = Object.assign({}, s._winCache[0]);
 let renders = 0;
 const box = {};
 new Function('s', 'window', 'document', '_loadRoomCfg', '_getWinCache', '_setWinCache', '_winKind', 'renderWinEditorFull', 'alert', 'box',
-  code + '\nObject.assign(box,{clamp:_clampWinGeom,clear:_winClearHistory,undo:undoWin,redo:redoWin,copy:copyWin,paste:pasteWin,layer:_winLayer,align:_winAlign,distribute:_winDistribute,remember:_winRemember,select:selWin,move:winCanvasMouseMove,up:winCanvasMouseUp,cropMove:cropBoardMouseMove,cropUp:cropBoardMouseUp,setDrag:function(v){_dragging=v;},setCropDrag:function(v){_cropDrag=v;},undoLen:function(){return _winUndo.length;},resetClock:function(){_winUndoAt=0;}});')
+  code + '\nObject.assign(box,{clamp:_clampWinGeom,clear:_winClearHistory,undo:undoWin,redo:redoWin,copy:copyWin,paste:pasteWin,layer:_winLayer,align:_winAlign,distribute:_winDistribute,remember:_winRemember,select:selWin,move:winCanvasMouseMove,up:winCanvasMouseUp,cropMove:cropBoardMouseMove,cropUp:cropBoardMouseUp,setDrag:function(v){_dragging=v;},setCropDrag:function(v){_cropDrag=v;},undoLen:function(){return _winUndo.length;},resetClock:function(){_winUndoAt=0;},resetCropClock:function(){_cropLiveAt=0;},clearCropPending:function(){_autoSyncTimer=null;}});')
   (s, {}, { getElementById: id => id === 'cropBoard' ? { clientWidth: 100, clientHeight: 100 } : null }, () => cfg, () => s._winCache, w => { s._winCache = w; s._winKey = 'room_1|A'; }, () => 'material', () => { renders++; }, m => { throw Error(m); }, box);
 eq('越界几何被收回调内', box.clamp({ x: -50, y: 9999, width: 9999, height: 1 }), { x: 0, y: 1016, width: 1920, height: 64 });
 s._winCache = null; s._winKey = ''; box.select('a');
@@ -75,17 +76,19 @@ box.up();
 eq('真实拖动触发一次自动保存', box.sync, 1);
 s._selWin = { id: 'a', name: '一', crop: { x: 0, y: 0, w: 0.5, h: 0.5 } };
 s._winCache = [s._selWin];
-box.clear(); box.resetClock(); box.sync = 0;
+box.clear(); box.resetClock(); box.resetCropClock(); box.clearCropPending(); box.sync = 0;
 box.setCropDrag({ mode: 'move', startX: 0, startY: 0, startCrop: { x: 0, y: 0, w: 0.5, h: 0.5 }, moved: false });
 box.cropMove({ clientX: 0, clientY: 0 });
 eq('零位移取景拖动不产生撤销历史', box.undoLen(), 0);
 box.cropUp();
-eq('单击取景框不触发自动保存', box.sync, 0);
+eq('单击取景框不触发设备同步', [box.sync, box.live], [0, undefined]);
+box.clear(); box.resetClock(); box.resetCropClock(); box.clearCropPending(); box.sync = 0; box.live = 0;
 box.setCropDrag({ mode: 'move', startX: 0, startY: 0, startCrop: { x: 0, y: 0, w: 0.5, h: 0.5 }, moved: false });
 box.cropMove({ clientX: 10, clientY: 0 });
 eq('真实取景拖动记录撤销历史', box.undoLen(), 1);
+eq('取景拖动期间立即实时下发', [box.sync, box.live], [1, true]);
 box.cropUp();
-eq('真实取景拖动触发自动保存', box.sync, 1);
+eq('取景拖动松手补发最终状态', [box.sync, box.live], [2, true]);
 eq('画布下方操作工具栏使用横向分组', /\.win-actions-horizontal\{[^}]*display:flex/.test(src), true);
 eq('操作工具栏位于画布主列内', /class="win-editor-main"/.test(src) && /h \+= actionsHtml \+ '<\/div>' \+ sidebarHtml/.test(src), true);
 eq('操作按钮统一禁用态', /\.win-action-btn:disabled\{opacity:\.46;cursor:not-allowed\}/.test(src), true);

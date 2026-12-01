@@ -6248,6 +6248,7 @@ function resetWinCrop() {
     if (!s._selWin) return;
     var id = s._selWin.id, wins = s._winCache || [];
     _setWinCrop(wins.find(function(x) { return x.id === id; }) || s._selWin, { x: 0, y: 0, w: 1, h: 1 });
+    scheduleCropLiveSync();
     autoSyncWinConfig();
 }
 
@@ -6269,6 +6270,7 @@ function updWinCropField(field, value) {
     else if (field === 'width') { c.w = v; if (locked) c.h = v / k; }
     else { c.h = v; if (locked) c.w = v * k; }
     _setWinCrop(w, c);
+    scheduleCropLiveSync();
     autoSyncWinConfig();
 }
 
@@ -6291,6 +6293,7 @@ function setCropRatio(ratioStr) {
     // 贴边时按比例整体缩小，避免 _cropOf 只夹宽（高）而破掉目标比例
     var f = Math.min(1, (1 - c0.x) / nw, (1 - c0.y) / nh);
     _setWinCrop(w, { x: c0.x, y: c0.y, w: nw * f, h: nh * f });
+    scheduleCropLiveSync();
     autoSyncWinConfig();
 }
 
@@ -6468,7 +6471,7 @@ function _paintCropUI() {
     }
 }
 
-/** 画板交互：绿框本体 = 平移取景，8 个把手 = 对应边/角缩放；拖动期间只改本地，松手防抖同步一次 */
+/** 画板交互：绿框本体 = 平移取景，8 个把手 = 对应边/角缩放；拖动期间 350ms 节流实时同步，松手补发最终状态 */
 function _bindCropBoard() {
     var board = document.getElementById('cropBoard');
     if (!board) return;
@@ -6598,6 +6601,7 @@ function cropBoardMouseMove(e) {
                   Math.abs(nextCrop.w - curCrop.w) > 1e-6 || Math.abs(nextCrop.h - curCrop.h) > 1e-6;
     if (!_cropDrag.moved && changed) { _winRemember(); _cropDrag.moved = true; }
     _setWinCrop(target, nextCrop);
+    if (changed) scheduleCropLiveSync();
 }
 
 function cropBoardMouseUp() {
@@ -6605,7 +6609,7 @@ function cropBoardMouseUp() {
     var moved = _cropDrag.moved;
     _cropDrag = null;
     _clearCropSnapGuides();
-    if (moved) autoSyncWinConfig();
+    if (moved) flushCropLiveSync();
 }
 
 // ============================================================================
@@ -6623,6 +6627,7 @@ function nudgeSelWin(dx, dy) {
         p.x = Math.min(Math.max(p.x + dx, 0), _IN_W - p.w);
         p.y = Math.min(Math.max(p.y + dy, 0), _IN_H - p.h);
         _setWinCrop(w, { x: p.x / _IN_W, y: p.y / _IN_H, w: p.w / _IN_W, h: p.h / _IN_H });
+        scheduleCropLiveSync();
     } else {
         w.x = Math.max(0, (w.x || 0) + dx);
         w.y = Math.max(0, (w.y || 0) + dy);
@@ -6992,10 +6997,12 @@ async function updSceneMaster(v) {
 
 // ============================================================================
 // 【F-09d】【自动同步】编辑完成 → 500ms 防抖 → PUT /windows 带 live:true → 服务端下发 update_windows
+// 取景额外走 350ms 实时轻推，最终落点仍由防抖兜住。
 // 前端不直连 MQTT：落库与下发都在服务端（收敛点 notifyRoomConfigChanged），这里只负责把编辑攒成一笔。
-// 设备收到 update_windows 原地改视图，不释放播放器、视频不从头播；拖动过程中零请求。
+// 设备收到 update_windows 原地改视图，不释放播放器、视频不从头播。
 // ============================================================================
 var _autoSyncTimer = null;
+var _cropLiveAt = 0;
 
 // 【自动同步】窗口配置任何修改完成后自动保存并同步一次（现场人员免手动点"保存并推送"）
 // 防抖 500ms 合并连续修改（打字/连拖/多滑条）；走 live 轻推通道：服务端落库 + 设备原地更新
@@ -7010,6 +7017,26 @@ function autoSyncWinConfig() {
         if (_winCacheKey() !== _k) return;
         saveWindows(true);
     }, 500);
+}
+
+/**
+ * 取景拖动期间的实时轻推：同一场编辑最多 350ms 发一笔最新状态。
+ * 松手由 flushCropLiveSync 补最终落点；数值输入另保留 autoSync 兜住连续改值的最后一笔。
+ */
+function scheduleCropLiveSync() {
+    if (!s.rf) return;
+    var now = Date.now();
+    if (now - _cropLiveAt < 350) return;
+    _cropLiveAt = now;
+    saveWindows(true);
+}
+
+/** 取景区松手：取消拖动期间留下的防抖尾巴，立刻把最终 crop 以 live 轻推落到设备。 */
+function flushCropLiveSync() {
+    if (_autoSyncTimer) { clearTimeout(_autoSyncTimer); _autoSyncTimer = null; }
+    if (!s.rf) return _winSaveTail;
+    _cropLiveAt = Date.now();
+    return saveWindows(true);
 }
 
 /**
