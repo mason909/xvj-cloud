@@ -5939,8 +5939,7 @@ function renderWinCanvas(wins) {
         var _isVideo = _winKind(w) === 'video';
         var _rgb = _isVideo ? '61,220,132' : '233,69,96';
         var _col = _isVideo ? '#3ddc84' : '#e94560';
-        var _bg = _isTestBg
-            ? ';background:linear-gradient(rgba(0,0,0,0.45),rgba(0,0,0,0.45)),#000 url(testcard.jpg) center/100% 100% no-repeat'
+        var _bg = _isTestBg ? _testBgCanvasStyle(w)
             : (sel ? ';background:rgba(' + _rgb + ',0.18)' : ';background:rgba(' + _rgb + ',0.08)');
         var el = document.createElement('div');
         el.className = 'win-rect' + (_isVideo ? ' video' : '') + (sel ? ' selected' : '');
@@ -6190,6 +6189,7 @@ function _renderWinRects(wins) {
         el.style.width = ((w.width||320) * _canvasScale) + 'px';
         el.style.height = ((w.height||180) * _canvasScale) + 'px';
         _applyWinTransform(el, w);
+        _applyTestBgCanvas(el, w);
         if (_winKind(w) !== _curWinTab()) el.style.opacity = _dimWinOpacity(w);
     });
 }
@@ -6229,6 +6229,21 @@ function _cropOf(w) {
     return { x: x, y: y, w: cw, h: ch };
 }
 
+/** 测试背景画布样式：把取景框对应的输入画面区域拉伸填满窗口框，与输出预览同一算法 */
+function _testBgCanvasStyle(w) {
+    var c = _cropOf(w);
+    var bx = c.w >= 1 ? 0 : c.x / (1 - c.w) * 100;
+    var by = c.h >= 1 ? 0 : c.y / (1 - c.h) * 100;
+    var bs = (100 / c.w).toFixed(2) + '% ' + (100 / c.h).toFixed(2) + '%';
+    var bp = bx.toFixed(2) + '% ' + by.toFixed(2) + '%';
+    return ';background:linear-gradient(rgba(0,0,0,0.45),rgba(0,0,0,0.45)),#000 url(testcard.jpg) ' + bp + '/' + bs + ' no-repeat';
+}
+
+/** 局部重绘时同步刷新测试背景取景，避免拖动窗口或取景后仍显示完整图卡 */
+function _applyTestBgCanvas(el, w) {
+    if (w && w.content && w.content.type === 'color') el.style.background = _testBgCanvasStyle(w).slice(1);
+}
+
 /** 取景框把手：8 向（4 角 + 4 边），data-cdir 供拖动方向判定；cfSize 为取景尺寸实时回显 */
 function _cropFrameHtml() {
     return '<div class="cf-size" id="cfSize"></div><div class="cf-orien" id="cfOrien">▲</div>' + ['nw','n','ne','w','e','sw','s','se'].map(function(d) {
@@ -6236,12 +6251,13 @@ function _cropFrameHtml() {
     }).join('');
 }
 
-/** 写回取景区的唯一入口：始终新建对象（不与 s._selWin 共享引用），再刷新画板与输出预览 */
+/** 写回取景区的唯一入口：始终新建对象（不与 s._selWin 共享引用），再刷新画板、输出预览和画布测试背景 */
 function _setWinCrop(w, crop) {
     if (!w) return;
     w.crop = _cropOf({ crop: crop });
     if (s._selWin && s._selWin.id === w.id && s._selWin !== w) s._selWin.crop = Object.assign({}, w.crop);
     _paintCropUI();
+    if (s._winCache) _renderWinRects(s._winCache);
 }
 
 function resetWinCrop() {
@@ -6345,7 +6361,7 @@ function renderCropEditor(wins, area) {
         h += _winFlipRotRowsHtml(cur);
         h += '<div class="crop-out-preview" id="cropOutPreview" style="margin-top:6px"><div id="cropOutInner"></div></div>';
         h += '<div class="crop-out-cap" id="cropOutTitle">输出 ' + (cur.width||0) + '×' + (cur.height||0) + ' px</div>';
-        if (!_isVideoWin(cur)) h += '<div class="crop-hint" style="margin-top:4px;color:#c8a">当前切片内容无视频画面（' + (cur.content && cur.content.type === 'HDMI' ? '点歌屏' : '测试背景') + '），取景暂不影响设备显示。</div>';
+        if (!_isVideoWin(cur)) h += '<div class="crop-hint" style="margin-top:4px;color:#c8a">当前切片不播视频（' + (cur.content && cur.content.type === 'HDMI' ? '点歌屏' : '测试背景') + '）；设备端测试背景图卡会随取景框实时裁切，便于判断画面比例。</div>';
     }
     h += '<button class="win-save-btn" id="winSaveBtn" style="margin-top:auto" onclick="saveWindows()">💾 保存并推送</button>';
     h += '</div>';
