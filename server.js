@@ -1876,12 +1876,12 @@ app.post('/api/pad/heartbeat', (req, res) => {
 // ============================================================================
 const PAD_ACTION_ALLOW = ['apply_material', 'gift_play', 'fx', 'fx_clear',
                           'pause_all', 'resume_all', 'stop_all'];
-const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR'];
+const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR', 'BOUNCE'];
 const PAD_CMD_ACK_MS = 2000;
 const padCmdPending = new Map();   // cmd_id -> { res, timer, pad_id, device_id }
 const padCmdRate = new Map();      // pad_id -> { n, at }，1s 窗口
 
-/** XY 垫按 30Hz 合并发送，留到 45 次/秒；超了回 RATE_LIMITED，不排队 */
+/** 钢琴键点按 + 连点限流，45 次/秒足够；超了回 RATE_LIMITED，不排队 */
 function padCmdRateOk(padId, now) {
   var rec = padCmdRate.get(padId);
   if (!rec || now - rec.at > 1000) { rec = { n: 0, at: now }; padCmdRate.set(padId, rec); }
