@@ -141,6 +141,9 @@ ok('未知 kind 一律 400', /PAD_FX_KINDS\.indexOf\(fxKind\) === -1/.test(cmdHa
 ok('COLOR 与 STROBE_COLOR 共用 0~6 整数门禁',
   /fxKind === 'COLOR' \|\| fxKind === 'STROBE_COLOR'/.test(cmdHandler) && /Number\.isInteger\(fxValue\)/.test(cmdHandler));
 ok('命令原样透传 kind 与 value', /cmd\.kind = fxKind[\s\S]*?cmd\.value = fxValue/.test(cmdHandler));
+ok('素材点播 window 白名单含 all（PAD 0.1.29 口径）',
+  /const PAD_MATERIAL_TARGETS = \['all', 'main', 'second'\]/.test(src) &&
+  /PAD_MATERIAL_TARGETS\.indexOf\(target\) === -1/.test(cmdHandler));
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

@@ -1877,6 +1877,8 @@ app.post('/api/pad/heartbeat', (req, res) => {
 const PAD_ACTION_ALLOW = ['apply_material', 'gift_play', 'fx', 'fx_clear',
                           'pause_all', 'resume_all', 'stop_all'];
 const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR', 'BOUNCE', 'STROBE_COLOR'];
+// all = 主副屏都切（PAD 0.1.29 起的唯一口径）；main/second 留给旧版 PAD 兼容
+const PAD_MATERIAL_TARGETS = ['all', 'main', 'second'];
 const PAD_CMD_ACK_MS = 2000;
 const padCmdPending = new Map();   // cmd_id -> { res, timer, pad_id, device_id }
 const padCmdRate = new Map();      // pad_id -> { n, at }，1s 窗口
@@ -1928,8 +1930,8 @@ app.post('/api/pad/command', (req, res) => {
     if (!(folder >= 1 && folder <= 99)) return res.status(400).json({ error: 'folder 越界（1~99）', code: 'CONFLICT' });
     if (!material) return res.status(400).json({ error: 'material 文件名不合法', code: 'CONFLICT' });
   }
-  if (action === 'apply_material' && target !== 'main' && target !== 'second') {
-    return res.status(400).json({ error: 'window 只能是 main/second', code: 'CONFLICT' });
+  if (action === 'apply_material' && PAD_MATERIAL_TARGETS.indexOf(target) === -1) {
+    return res.status(400).json({ error: 'window 只能是 all/main/second', code: 'CONFLICT' });
   }
   var fxValue = 0;
   if (action === 'fx') {

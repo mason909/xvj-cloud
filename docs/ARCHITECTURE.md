@@ -493,7 +493,7 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 | `reopen_desktop` | 唤回画面：设备侧用 root `am start` 把自己顶回前台，回到前台那次按 `scenes_json` 缓存重建；无 root 就只放开闸门，等现场按 HOME 键或点桌面图标。已非授权态则改播欢迎视频 |
 | `screenshot` | 实时截图：服务端补 `upload_url` + 一次性 `token`，设备 root `screencap` 出 PNG、压到 ≤1280 宽 JPEG 后 POST 回来；只读一帧画面，不动播放与配置（APK【A-16】/ 云端【S-15】） |
 | `secondary_display` | 副屏（1080/eDP）运行时开关：载荷 `{action:'secondary_display', on:true|false}`（服务端强制布尔）。设备 root 写 `/data/xvj-edp.on` 标记 + `/sys/class/drm/card0-eDP-1/status` + `uevent change`；之后由看护 `xvj-edp-guard.sh` 每 5 秒按标记保持（HWC 会热插拔重探改回 off）。无 root 只记一行拒绝。实际状态随心跳 `secondary_display` 回传，管理台设备卡按它渲染（APK【A-18】） |
-| `apply_material` | 目标屏在播格子的窗口换单只素材，不改 config/rev |
+| `apply_material` | 主副屏同目录在播窗口各换单只素材（`window=all`；旧版 main/second 兼容），不改 config/rev |
 | `gift_play` | 主副屏各一路 luma-key 解码，按可见 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成；播完或 12s 自动收层 |
 | `fx` | `FxController.apply(..., REMOTE)`，与 DMX 共用状态机；DMX 正持有同一特效时回 `BUSY`。`kind` 里的 `COLOR`/`STROBE_COLOR` 是枚举线序，云端强制 0~6 整数；`STROBE_COLOR` 只记闪帧颜色偏好，频闪由 DMX 通道 3 驱动时盒子仍用白帧 |
 | `fx_clear` | `FxController.clearRemote()`；只释放远端特效，DMX 已落地且仍持有的通道保留 |
