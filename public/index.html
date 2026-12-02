@@ -1275,7 +1275,8 @@ function sp(p, force) {
     else if (p === 'operations') { loadOpLogs(); }
 }
 
-// 设备状态轻量轮询：只更新 s.ds 并重绘设备区，不触碰客户/房间 tab
+// 设备状态轻量轮询：更新 s.ds 并重绘设备区；顺手把同一份列表喂给房间绿点（_setRoomDots），
+// 绿点本身另有 10s 的独立节拍（_ensureRoomDotPoll），这里只是省一次 /api/devices
 async function pd() {
     var seq = (s._pdSeq || 0) + 1;
     s._pdSeq = seq;
