@@ -1265,6 +1265,7 @@ function sp(p, force) {
         s.rf = localStorage.getItem('xroom') || '';
         ld();
         lr();
+        _ensureRoomDotPoll();
         // 轮询只刷新设备状态（pd），不重绘客户/房间 tab——全量重绘会吞掉正在进行的点击
         s.devicePollInterval = setInterval(pd, 30000);
     } else if (p === 'unregistered') { lu(); s.unregPollInterval = setInterval(pollUnreg, 30000); }
@@ -1282,6 +1283,7 @@ async function pd() {
         var list = asList(await apiGet('/api/devices'));
         if (seq !== s._pdSeq || s.p !== 'devices') return;
         s.ds = list;
+        _setRoomDots(list);
         // 编辑态只静默更新数据，不重绘（避免打断正在进行的编辑）
         if (s.rf && !s._windowEditorActive && !s._wpMode && !s._psMode && !s._cropMode && !s._logoMode && !s._padMode) rmDevice();
     } catch (e) {}
@@ -7730,19 +7732,39 @@ function rd() {
     h += '<div class="tab" title="新建房间" onclick="createRoom()" style="border-style:dashed">+</div></div>';
     document.getElementById('df').innerHTML = h;
     applyRoomDots();
-    if (!s._roomDotTimer) { s._roomDotTimer = setInterval(refreshRoomDots, 30000); refreshRoomDots(); }
+    _ensureRoomDotPoll();
     if (s.rf) { rmDevice(); return; }
     g.innerHTML = '<div class="empty">请选择或创建房间</div><button class="btn btn-primary" style="margin-top:10px" onclick="createRoom()">+ 新建房间</button>';
 }
 
 // 房间 tab 右上角在线小绿点：该房任一设备在线即亮。
-// 设备状态只在 /api/devices 里（心跳刷 status），30s 一轮；只增删点、不重画 tab，避免打断点击与悬停。
+// 轮询表由 sp('devices') 兜底启动（不等 lr() 成功，读房间失败也不至于让小绿点整场不亮），
+// 10s 一拍：心跳 15s、服务端离线判定 10s 一轮，再拖延长就会出现「设备明明在线但点不亮、
+// 刷一下页面才亮」的错觉。同一时刻只发一条请求，慢回包不叠加。
+function _ensureRoomDotPoll() {
+    if (s._roomDotTimer) return;
+    s._roomDotTimer = setInterval(refreshRoomDots, 10000);
+    refreshRoomDots();
+}
+
+// 后台标签页的定时器会被浏览器降频到分钟级，切回前台立刻补一拍
+document.addEventListener('visibilitychange', function() {
+    if (!document.hidden && s.p === 'devices') refreshRoomDots();
+});
+
 async function refreshRoomDots() {
-    if (s.p !== 'devices') return;
+    if (s.p !== 'devices' || s._roomDotBusy) return;
+    s._roomDotBusy = true;
     var list;
     try { list = asList(await apiGet('/api/devices')); }
     catch (e) { console.error('房间在线状态读取失败:', e.message); return; }
+    finally { s._roomDotBusy = false; }
     if (s.p !== 'devices') return;
+    _setRoomDots(list);
+}
+
+// 只增删点、不重画 tab，避免打断点击与悬停；pd() 的设备轮询回包也走这里，省一次请求
+function _setRoomDots(list) {
     var map = {};
     list.forEach(function(d) { if (d.authorized === 1 && d.status === 'online' && d.room_id) map[d.room_id] = true; });
     s._roomOnline = map;
