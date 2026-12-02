@@ -9,7 +9,7 @@ function grab(name) {
   const j = src.indexOf('\n}\n', i);
   return src.slice(start, j + 2);
 }
-const names = ['_winCacheKey', '_clampWinGeom', '_winClearHistory', '_winHistoryKey', '_winRemember', '_winRestoreHistory', 'undoWin', 'redoWin', 'copyWin', 'pasteWin', '_winLayer', '_winAlign', '_winDistribute', 'selWin', '_cropOf', '_testBgCanvasStyle', 'winCanvasMouseMove', 'winCanvasMouseUp', 'scheduleCropLiveSync', 'flushCropLiveSync', 'cropBoardMouseMove', 'cropBoardMouseUp'];
+const names = ['_winCacheKey', '_clampWinGeom', '_winClearHistory', '_winHistoryKey', '_winRemember', '_winRestoreHistory', 'undoWin', 'redoWin', 'copyWin', 'pasteWin', '_winLayer', '_winAlign', '_winDistribute', 'selWin', '_cropOf', '_testBgCanvasStyle', '_winCycleAt', 'winCanvasMouseMove', 'winCanvasMouseUp', 'scheduleCropLiveSync', 'flushCropLiveSync', 'cropBoardMouseMove', 'cropBoardMouseUp'];
 const historyVars = src.match(/^var _winUndo = .*$/m)[0];
 const code = 'var _designW=1920,_designH=1080,_viewX=0,_viewY=0,_viewW=1920,_viewH=1080;\n'
     + 'var _dragging=null,_cropDrag=null,_canvasScale=1,SNAP_SCREEN_PX=7,_snapGuides={v:[],h:[]},_cropLiveAt=0,_autoSyncTimer=null,_winSaveTail=Promise.resolve();\n'
@@ -33,7 +33,7 @@ s._selWin = Object.assign({}, s._winCache[0]);
 let renders = 0;
 const box = {};
 new Function('s', 'window', 'document', '_loadRoomCfg', '_getWinCache', '_setWinCache', '_winKind', 'renderWinEditorFull', 'alert', 'box',
-  code + '\nObject.assign(box,{clamp:_clampWinGeom,clear:_winClearHistory,undo:undoWin,redo:redoWin,copy:copyWin,paste:pasteWin,layer:_winLayer,align:_winAlign,distribute:_winDistribute,remember:_winRemember,select:selWin,testBg:_testBgCanvasStyle,move:winCanvasMouseMove,up:winCanvasMouseUp,cropMove:cropBoardMouseMove,cropUp:cropBoardMouseUp,setDrag:function(v){_dragging=v;},setCropDrag:function(v){_cropDrag=v;},undoLen:function(){return _winUndo.length;},resetClock:function(){_winUndoAt=0;},resetCropClock:function(){_cropLiveAt=0;},clearCropPending:function(){_autoSyncTimer=null;}});')
+  code + '\nObject.assign(box,{clamp:_clampWinGeom,clear:_winClearHistory,undo:undoWin,redo:redoWin,copy:copyWin,paste:pasteWin,layer:_winLayer,align:_winAlign,distribute:_winDistribute,remember:_winRemember,select:selWin,testBg:_testBgCanvasStyle,cycle:_winCycleAt,move:winCanvasMouseMove,up:winCanvasMouseUp,cropMove:cropBoardMouseMove,cropUp:cropBoardMouseUp,setDrag:function(v){_dragging=v;},setCropDrag:function(v){_cropDrag=v;},undoLen:function(){return _winUndo.length;},resetClock:function(){_winUndoAt=0;},resetCropClock:function(){_cropLiveAt=0;},clearCropPending:function(){_autoSyncTimer=null;}});')
   (s, {}, { getElementById: id => id === 'cropBoard' ? { clientWidth: 100, clientHeight: 100 } : null }, () => cfg, () => s._winCache, w => { s._winCache = w; s._winKey = 'room_1|A'; }, () => 'material', () => { renders++; }, m => { throw Error(m); }, box);
 eq('越界几何被收回调内', box.clamp({ x: -50, y: 9999, width: 9999, height: 1 }), { x: 0, y: 1016, width: 1920, height: 64 });
 s._winCache = null; s._winKey = ''; box.select('a');
@@ -53,6 +53,21 @@ s._selWin = Object.assign({}, s._winCache[0]); box.align('right');
 eq('右齐不越界', s._winCache[0].x + s._winCache[0].width, 1920);
 s._winCache = s._winCache.slice(0, 3); s._winCache[0].x = 0; s._winCache[1].x = 400; s._winCache[2].x = 800; s._selWin = Object.assign({}, s._winCache[0]); box.distribute();
 eq('三窗水平等距', [s._winCache[0].x, s._winCache[1].x, s._winCache[2].x], [0, 400, 800]);
+// 完全重叠：同一位置连点按真实 Z 序逐层下钻，点未选中的窗或空白不循环
+var ov = [
+  { id: 'top', x: 100, y: 100, width: 300, height: 200, zIndex: 5 },
+  { id: 'under', x: 100, y: 100, width: 300, height: 200, zIndex: 4 },
+  { id: 'other', x: 900, y: 700, width: 100, height: 100, zIndex: 9 }
+];
+eq('重叠时点击已选中的最上层下钻到下层', box.cycle(ov, 'top', 'top', 150, 150, 'material').id, 'under');
+eq('再点下层绕回最上层', box.cycle(ov, 'under', 'under', 150, 150, 'material').id, 'top');
+eq('点未选中的窗口不跳层', box.cycle(ov, 'under', 'top', 150, 150, 'material'), null);
+eq('点空白处不循环', box.cycle(ov, 'top', 'top', 50, 50, 'material'), null);
+eq('同 Z 序按后加入者在上', box.cycle([
+  { id: 'x', x: 0, y: 0, width: 10, height: 10, zIndex: 1 },
+  { id: 'y', x: 0, y: 0, width: 10, height: 10, zIndex: 1 }
+], 'y', 'y', 5, 5, 'material').id, 'x');
+eq('选中窗在画布上临时置顶', /\.win-rect\.selected\{[^}]*z-index:10000!important/.test(src), true);
 box.copy(); box.paste(); box.undo();
 var beforeClear = s._winCache.length;
 box.clear(); box.undo(); box.redo();

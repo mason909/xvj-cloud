@@ -152,11 +152,11 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 /* Phase2: 多窗口配置编辑器 */
 .win-editor-wrap{display:flex;gap:16px;margin-top:10px;height:calc(100vh - var(--editor-inset));min-height:400px}
 .win-editor-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
-.win-canvas-area{flex:1;background:#1a1a1a;border:1px solid #333;border-radius:8px;position:relative;overflow:hidden;min-width:0}
+.win-canvas-area{flex:1;background:#1a1a1a;border:1px solid #333;border-radius:8px;position:relative;overflow:hidden;min-width:0;isolation:isolate}
 .win-canvas{position:absolute;top:0;left:0;width:100%;height:100%}
 .win-device-frame{position:absolute;border:2px solid #444;border-radius:2px;background:rgba(255,255,255,0.03);box-sizing:border-box}
 .win-rect{position:absolute;box-sizing:border-box;border:2px solid rgba(233,69,96,0.7);background:rgba(233,69,96,0.08);border-radius:3px;cursor:move;display:flex;align-items:center;justify-content:center;font-size:var(--fs-micro);color:#e94560;overflow:hidden;min-width:20px;min-height:20px;user-select:none}
-.win-rect.selected{border-color:#e94560;background:rgba(233,69,96,0.18)}
+.win-rect.selected{border-color:#e94560;background:rgba(233,69,96,0.18);z-index:10000!important;box-shadow:0 0 0 1px rgba(255,255,255,.18),0 6px 18px rgba(0,0,0,.45)}
 .win-rect:focus{outline:2px solid #e94560;outline-offset:1px}
 .win-rect.video:focus{outline-color:#3ddc84}
 .win-rect .wr-name{position:absolute;top:3px;left:5px;font-size:var(--fs-micro);color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:90%}
@@ -267,19 +267,19 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 @media(max-width:1100px){.win-actions-horizontal .win-actions-status{flex-basis:100%;flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid hsl(var(--win-action-border))}}
 @keyframes winSavePulse{0%,100%{opacity:.45}50%{opacity:1}}
 @media(prefers-reduced-motion:reduce){.win-save-state[data-state="saving"]::before{animation:none}.win-action-btn{transition:none}}
-.win-canvas-info{position:absolute;bottom:8px;left:10px;background:rgba(0,0,0,0.7);color:#888;font-size:var(--fs-micro);padding:3px 8px;border-radius:4px;pointer-events:none;z-index:10}
+.win-canvas-info{position:absolute;bottom:8px;left:10px;background:rgba(0,0,0,0.7);color:#888;font-size:var(--fs-micro);padding:3px 8px;border-radius:4px;pointer-events:none;z-index:10002}
 /* 吸附：画布右上角的独立开关 + 命中时贴在目标线上的 1px 辅助线（只在拖动期间存在） */
-.win-snap-tools{position:absolute;top:8px;right:10px;z-index:11;display:flex;align-items:center;gap:6px}
+.win-snap-tools{position:absolute;top:8px;right:10px;z-index:10003;display:flex;align-items:center;gap:6px}
 /* 自成一套：属性面板那两条 .lock-btn 规则挂在 .win-prop-row 下，画布上的按钮够不着，
    只写 background 会连文字颜色一起退回浏览器默认按钮样式（深字压黑底=看不清） */
 /* 吸附开关两处共用（窗口画布右上角 / 输入截取画板工具行），所以两套容器同一套样式 */
 .win-snap-tools .lock-btn,.crop-tools .lock-btn,.win-base-tools .lock-btn{font-size:var(--fs-micro);padding:2px 7px;cursor:pointer;border-radius:4px;border:1px solid #4a4a4a;background:rgba(0,0,0,.55);color:#bbb;flex-shrink:0}
 .win-snap-tools .lock-btn.active,.crop-tools .lock-btn.active,.win-base-tools .lock-btn.active{border-color:#e94560;background:rgba(233,69,96,.22);color:#ff8fa3}
 /* 输出基准（房间级画布尺子）摆在画布右下角，与左下角的"画布尺寸"读数同一行高，一眼对上 */
-.win-base-tools{position:absolute;bottom:8px;right:10px;z-index:11;display:flex;align-items:center;gap:5px;font-size:var(--fs-micro);color:#888}
+.win-base-tools{position:absolute;bottom:8px;right:10px;z-index:10004;display:flex;align-items:center;gap:5px;font-size:var(--fs-micro);color:#888}
 .win-base-tools input{width:52px;font-size:var(--fs-micro);padding:2px 4px;background:#1a1a1a;border:1px solid #4a4a4a;border-radius:3px;color:#ccc}
 .win-base-tools input:focus{outline:1px solid #e94560;border-color:#e94560}
-.win-guide{position:absolute;background:#f5a623;pointer-events:none;z-index:20;box-shadow:0 0 3px rgba(245,166,35,.6)}
+.win-guide{position:absolute;background:#f5a623;pointer-events:none;z-index:10001;box-shadow:0 0 3px rgba(245,166,35,.6)}
 .win-guide.vg{width:1px}
 .win-guide.hg{height:1px}
 .win-ratio-presets{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
@@ -5722,7 +5722,8 @@ function _winGeomRowsHtml(w, asCrop) {
     ratioPresets.forEach(function(p) { h += '<button class="win-ratio-btn" onclick="' + (asCrop ? 'setCropRatio' : 'setWinRatio') + '(\'' + p.w + ',' + p.h + '\')">' + p.label + '</button>'; });
     h += '</div>';
     h += '<div style="color:#666;font-size:var(--fs-micro);padding:2px 0 6px">点一下框体即聚焦，之后按 ← ↑ → ↓ 微调位置 1px，Shift + 方向键 10px'
-        + (asCrop ? '' : '；拖动与拖角默认吸附画布/其它窗口的边和中心，按住 Shift 临时不吸（开关在画布右上角）') + '</div>';
+        + (asCrop ? '' : '；拖动与拖角默认吸附画布/其它窗口的边和中心，按住 Shift 临时不吸（开关在画布右上角）'
+            + '；窗口完全重叠时，在同一位置连点可逐层选中下层窗口（选中的窗在画布上临时置顶，真实 Z 序不变）') + '</div>';
     return h;
 }
 
@@ -5965,11 +5966,20 @@ function renderWinCanvas(wins) {
             if (e.button != null && e.button !== 0) return;
             e.stopPropagation();
             e.preventDefault();   // 不阻断默认动作的话，浏览器会把焦点打到已被重绘替换掉的旧节点，聚焦会丢
+            // 完全重叠：本次只是点击（没拖）就往下钻一层选被盖住的窗；真拖动时仍拖当前这扇
+            var cycleTo = null;
+            if (!e.target.dataset.dir) {
+                var cr = canvas.getBoundingClientRect();
+                var px = (e.clientX - cr.left) / _canvasScale + _viewX;
+                var py = (e.clientY - cr.top) / _canvasScale + _viewY;
+                var next = _winCycleAt(s._winCache || [], s._selWin && s._selWin.id, w.id, px, py, curTab);
+                if (next) cycleTo = next.id;
+            }
             selWin(w.id);
             // selWin 会重绘画布，旧元素已被替换，聚焦要落到重绘后的那个框上
             var ne = document.querySelector('[data-win-id="' + w.id + '"]');
             if (ne) ne.focus();
-            _dragging = { winId: w.id, mode: e.target.dataset.dir ? 'resize' : 'move', dir: e.target.dataset.dir || null, startX: e.clientX, startY: e.clientY, startWin: Object.assign({}, w), moved: false };
+            _dragging = { winId: w.id, mode: e.target.dataset.dir ? 'resize' : 'move', dir: e.target.dataset.dir || null, startX: e.clientX, startY: e.clientY, startWin: Object.assign({}, w), moved: false, cycleTo: cycleTo };
         };
         canvas.appendChild(el);
     });
@@ -6155,12 +6165,13 @@ function winCanvasMouseMove(e) {
 
 function winCanvasMouseUp() {
     if (!_dragging) return;
-    var moved = _dragging.moved;
+    var moved = _dragging.moved, cycleTo = _dragging.cycleTo;
     // 位置/尺寸在 mousemove 里已同步进 s._winCache 与 s._selWin，这里只收尾（原来那段"再抄一次 x/y"
     // 取的是 _dragging.id，而对象里存的键叫 winId，永远查不到窗口 —— 死代码，删）
     _dragging = null;
     _clearSnapGuides();
     if (moved) autoSyncWinConfig();
+    else if (cycleTo) selWin(cycleTo);   // 单击未拖动：选中被压在下层的那扇
 }
 
 // Arena 对标属性 → 画布占位框样式（renderWinCanvas 初建与 _renderWinRects 局部重绘共用，保证实时预览一致）
@@ -6188,6 +6199,7 @@ function _renderWinRects(wins) {
         el.style.top = (((w.y||0) - _viewY) * _canvasScale) + 'px';
         el.style.width = ((w.width||320) * _canvasScale) + 'px';
         el.style.height = ((w.height||180) * _canvasScale) + 'px';
+        el.style.zIndex = String(w.zIndex || 1);
         _applyWinTransform(el, w);
         _applyTestBgCanvas(el, w);
         if (_winKind(w) !== _curWinTab()) el.style.opacity = _dimWinOpacity(w);
@@ -6200,6 +6212,29 @@ function _curWinTab() { return s._winTab === 'video' ? 'video' : 'material'; }
 /** 非当前卡窗口的压暗不透明度：叠在窗口自身 opacity/enabled 之上（_applyWinTransform 会先写 opacity） */
 function _dimWinOpacity(w) {
     return ((w.opacity == null ? 1 : w.opacity) * (w.enabled === false ? 0.25 : 1) * 0.28).toFixed(3);
+}
+
+/**
+ * 完全重叠时的点选循环：返回当前卡里盖住 (x,y) 的窗口按真实 Z 序从上到下。
+ * 只有「点中的就是已选中的那扇」才往下钻一层（到底绕回最上层），否则照旧选最上层。
+ * 置顶只发生在画布渲染上（.win-rect.selected），窗口数据里的 zIndex 不动。
+ */
+function _winCycleAt(wins, selectedId, clickedId, x, y, tab) {
+    if (!selectedId || selectedId !== clickedId) return null;
+    var hits = [];
+    (wins || []).forEach(function(w, i) {
+        if (tab && _winKind(w) !== tab) return;
+        var wx = w.x || 0, wy = w.y || 0, ww = w.width || 0, wh = w.height || 0;
+        if (x < wx || x > wx + ww || y < wy || y > wy + wh) return;
+        hits.push({ w: w, i: i });
+    });
+    if (hits.length < 2) return null;
+    hits.sort(function(a, b) {
+        var za = a.w.zIndex || 1, zb = b.w.zIndex || 1;
+        return za === zb ? b.i - a.i : zb - za;
+    });
+    var at = hits.findIndex(function(h) { return h.w.id === clickedId; });
+    return at >= 0 ? hits[(at + 1) % hits.length].w : null;
 }
 
 // ============================================================================
