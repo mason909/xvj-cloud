@@ -2341,9 +2341,9 @@ function _wbFolderTabsInner() {
         var f = i.toString().padStart(2, '0');
         var ms = _materialIds(sceneFM[f]);
         var nm = (s.folderNames || {})[f] || '';
-        h += '<div class="tab ' + (s.f === f ? 'active' : '') + '" onclick="sf(\'' + escJsA(f) + '\')">'
+        h += '<div class="tab ' + (s.f === f ? 'active' : '') + '" data-folder="' + f + '" onclick="sf(\'' + escJsA(f) + '\')" title="双击整块改名：本店所有房间同步（含新建），A/B 幕共用；素材仍按编号寻址">'
             + '<span class="tab-n">' + f + '</span>'
-            + '<span class="tab-f" title="双击改名：本店所有房间同步（含新建），A/B 幕共用；素材仍按编号寻址" ondblclick="rfn(event,\'' + escJsA(f) + '\')">' + esc(nm || '\u00a0') + '</span>'
+            + '<span class="tab-f">' + esc(nm || '\u00a0') + '</span>'
             + '<span class="tab-d">' + (ms.length > 0 ? ms.length : '+') + '</span></div>';
     }
     return h;
@@ -2389,6 +2389,15 @@ function rfn(e, f) {
         });
     });
 }
+// 双击整块标签改名：第一下点击会重建标签条，浏览器就不给 dblclick 了；
+// 改听 mousedown 的 detail=2（第二下按下），这条不依赖节点是否被换掉
+document.addEventListener('mousedown', function (e) {
+    if (e.detail !== 2) return;
+    var el = e.target && e.target.closest ? e.target.closest('#wbTabs .tab[data-folder]') : null;
+    if (!el) return;
+    e.preventDefault();
+    rfn(e, el.getAttribute('data-folder'));
+});
 function rmDevice() {
     _syncWindowOverlays();   // 每次重绘都过一遍：窗口配置开/关、切房间都在这里收口，设备端浮层跟着走
     _syncLogoGrid();         // LOGO 辅助网格同款收敛：LOGO 页开/关（含被其它模式顶掉）、切房间都在这里收口

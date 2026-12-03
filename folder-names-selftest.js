@@ -166,7 +166,10 @@ function fakeDb(handlers) {
       fetch: (url, init) => { puts.push({ url, init }); return Promise.resolve(opts.fetch ? opts.fetch() : { ok: true, status: 200, json: () => Promise.resolve(JSON.parse(init.body)) }); },
       inputModal: (title, ph, dflt, cb) => { env.modal = { title, ph, dflt }; cb(opts.input === undefined ? 'K歌' : opts.input); },
       alert: m => env.alerts.push(m),
-      document: { getElementById: id => (id === 'wbTabs' ? tabsEl : null) },
+      document: {
+        getElementById: id => (id === 'wbTabs' ? tabsEl : null),
+        addEventListener: (t, fn) => { if (t === 'mousedown') env.dblH = fn; }
+      },
       encodeURIComponent, Promise, JSON
     };
     env.apiCalls = [];
@@ -184,8 +187,24 @@ function fakeDb(handlers) {
     eq('没名字的格子在名字行留空位（+ 只留给映射数，别出现两个 +）', /<span class="tab-n">03<\/span><span class="tab-f"[^>]*>[\s\u00a0]*<\/span>/.test(html) && html.indexOf('<span class="tab-f"[^>]*>+</span>') < 0, true);
     eq('30 个标签一个不少（副屏窗按格子名跳过会连坐漏建）', (html.match(/class="tab /g) || []).length, 30);
     eq('名字仍然过 esc（备注当年就是漏了 esc 留了个存储型 XSS）', /esc\(nm \|\| '/.test(uiBlock), true);
+    eq('整块标签带 data-folder（双击委托靠它拿编号）', /class="tab '[^>]*data-folder="' \+ f \+ '"/.test(uiBlock), true);
+    eq('标签内不再单独绑双击（整块统一入口）', /<span class="tab[^>]*ondblclick|class="tab '[^>]*ondblclick/.test(uiBlock), false);
+    eq('整块标签带改名字提示', /class="tab '[^>]*title="双击整块改名/.test(uiBlock), true);
+    eq('双击监听挂在 document 的 mousedown 上（第一下点击会重绘，dblclick 会被浏览器吞掉）', /document\.addEventListener\('mousedown'/.test(uiBlock), true);
     e.s.folderNames = { '01': '<img src=x onerror=1>' };
     eq('尖括号被转义', e._wbFolderTabsInner().indexOf('&lt;img') > 0, true);
+  }
+  {
+    const e = uiEnv({ input: '热场' });
+    eq('双击监听已注册到 document', typeof e.dblH, 'function');
+    let prevented = false;
+    e.dblH({ detail: 2, target: { closest: () => ({ getAttribute: () => '03' }) }, stopPropagation: () => {}, preventDefault: () => { prevented = true; } });
+    eq('第二下按下（detail=2）→ 打开 03 改名弹窗（门店取房间）', [e.modal && e.modal.title, prevented], ['文件夹 03 名字 · 鲸落', true]);
+    e.modal = null;
+    e.dblH({ detail: 2, target: { closest: () => null } });
+    eq('双击标签条外不弹窗', e.modal, null);
+    e.dblH({ detail: 1, target: { closest: () => ({ getAttribute: () => '03' }) } });
+    eq('单击（detail=1）只选夹、不弹改名窗', e.modal, null);
   }
   {
     const e = uiEnv({ input: '热场' });
