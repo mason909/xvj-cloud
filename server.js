@@ -54,7 +54,8 @@
  * 素材三层架构：
  *   素材库 [M] ──cp2p──→ 预设素材 [P] ──mapPreset──→ 房间 [D]
  *                       └──────────推送到房间──────────┘   // 旁路：素材库 id 直接进映射（线上有用到）
- *   两层目录号都是 01-30（界面签写死的）；预设那边额外用 PRESET_FOLDER_RE 挡住区间外的值。
+ *   通用两层目录号是 01-30（界面签写死的），31/32 是派对曲库 MV/音乐两夹（PAD 专用、只有这两夹出声，2026-12-03 老板定）；
+ *   预设那边额外用 PRESET_FOLDER_RE 挡住区间外的值。
  *   素材库 filename 在同目录内唯一（uniqueMaterialFilename 自动补 " (2)"）——
  *   设备端不按 id 而按 <目录>/<filename> 认文件，同名会互相覆盖下载与缓存。
  *
@@ -1875,10 +1876,14 @@ app.post('/api/pad/heartbeat', (req, res) => {
 // 这条路由必须注册在下面那道写接口闸门之前（PAD 没有管理会话/API key）。
 // ============================================================================
 const PAD_ACTION_ALLOW = ['apply_material', 'gift_play', 'fx', 'fx_clear',
-                          'pause_all', 'resume_all', 'stop_all'];
+                          'pause_all', 'resume_all', 'stop_all', 'song_play', 'song_control'];
 const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR', 'BOUNCE', 'STROBE_COLOR'];
 // all = 主副屏都切（PAD 0.1.29 起的唯一口径）；main/second 留给旧版 PAD 兼容
 const PAD_MATERIAL_TARGETS = ['all', 'main', 'second'];
+// 派对点歌（2026-12-03 老板定）：曲库存在盒子本机，folder 31=MV（画面+声音）、32=音乐（只出声）。
+// 这两夹是 PAD 专用有声夹，与墙板/DMX 的 1~30 格子、素材竖轨的 01~10 都不交叠，只经这里的显式编号到达。
+const PAD_SONG_FOLDERS = [31, 32];
+const PAD_SONG_OPS = ['pause', 'resume', 'next', 'prev', 'stop', 'volume', 'seek'];
 const PAD_CMD_ACK_MS = 2000;
 const padCmdPending = new Map();   // cmd_id -> { res, timer, pad_id, device_id }
 const padCmdRate = new Map();      // pad_id -> { n, at }，1s 窗口
@@ -1944,6 +1949,23 @@ app.post('/api/pad/command', (req, res) => {
       return res.status(400).json({ error: fxKind + ' 只能是 0~6 的整数', code: 'CONFLICT' });
     }
   }
+  var songOp = '';
+  var songValue = 0;
+  if (action === 'song_play') {
+    if (scene !== 'A' && scene !== 'B') return res.status(400).json({ error: 'scene 只能是 A/B', code: 'CONFLICT' });
+    if (PAD_SONG_FOLDERS.indexOf(folder) === -1) return res.status(400).json({ error: '点歌 folder 只能是 31/32', code: 'CONFLICT' });
+    if (!material) return res.status(400).json({ error: 'material 文件名不合法', code: 'CONFLICT' });
+  }
+  if (action === 'song_control') {
+    songOp = String(body.op || '').toLowerCase();
+    if (PAD_SONG_OPS.indexOf(songOp) === -1) return res.status(400).json({ error: 'song_control.op 不支持: ' + songOp, code: 'CONFLICT' });
+    if (songOp === 'volume' || songOp === 'seek') {
+      songValue = Number(body.value);
+      if (!Number.isFinite(songValue)) return res.status(400).json({ error: 'value 必须是数字', code: 'CONFLICT' });
+      if (songOp === 'volume' && (songValue < 0 || songValue > 100)) return res.status(400).json({ error: 'volume 只能是 0~100', code: 'CONFLICT' });
+      if (songOp === 'seek' && songValue < 0) return res.status(400).json({ error: 'seek 不能为负', code: 'CONFLICT' });
+    }
+  }
 
   db.query('SELECT p.id, p.room_id, p.name FROM room_pads p JOIN rooms r ON r.id = p.room_id WHERE p.token_hash = ? LIMIT 1',
     [padTokenHash(token)], function (err, rows) {
@@ -1964,6 +1986,11 @@ app.post('/api/pad/command', (req, res) => {
           cmd.scene = scene; cmd.folder = folder; cmd.material = material;
         } else if (action === 'fx') {
           cmd.kind = fxKind; cmd.value = fxValue;
+        } else if (action === 'song_play') {
+          cmd.scene = scene; cmd.folder = folder; cmd.material = material;
+        } else if (action === 'song_control') {
+          cmd.op = songOp;
+          if (songOp === 'volume' || songOp === 'seek') cmd.value = songValue;
         }
         var timer = setTimeout(function () {
           settlePadCmd(cmdId, { ok: false, err: 'TIMEOUT', cmd_id: cmdId, rev: null }, 200);
@@ -1978,7 +2005,7 @@ app.post('/api/pad/command', (req, res) => {
           logAction('pad_command', 'pad', {
             pad_id: pad.id, pad_name: pad.name, room_id: pad.room_id, device_id: dev.id,
             cmd_id: cmdId, action: action,
-            params: { scene: scene, folder: folder, material: material, window: target, kind: fxKind, value: fxValue }
+            params: { scene: scene, folder: folder, material: material, window: target, kind: fxKind, value: fxValue, op: songOp }
           });
         });
       });
@@ -1986,7 +2013,7 @@ app.post('/api/pad/command', (req, res) => {
 });
 
 // 【S-10h】 PAD 拉取本店文件夹名字 // GET /api/pad/folders
-// 只回名字，不回编号以外的寻址信息：PAD 的素材夹仍然按 01~30 编号寻址。
+// 只回名字，不回编号以外的寻址信息：PAD 的素材夹仍按编号寻址（01~30 通用，31/32 是派对曲库 MV/音乐两夹）。
 // 走独立路由而不是塞进 /api/room-materials-v2 —— 那个回包的消费方（盒子/PAD）都在按目录键遍历值，
 // 多一个非数组键就会把它们里的循环打挂。
 app.get('/api/pad/folders', (req, res) => {
@@ -2004,6 +2031,35 @@ app.get('/api/pad/folders', (req, res) => {
         var names = {};
         (frows || []).forEach(function (x) { if (x.name) names[x.folder] = x.name; });
         res.json({ store_name: store, names: names });
+      });
+    });
+});
+
+// 点歌状态回显 // GET /api/pad/song（Bearer PAD token）
+// 读执行盒心跳整段原文 status_data 里的 song 字段（盒子在播点歌曲时捎带：folder/material/position_ms/duration_ms/playing）。
+// 心跳 30s 一段，这不是实时进度：进度条由 PAD 本地按 duration 推算，本端点只用于进派对页/断线重连时校准一次。
+// 设备没在播（或旧版盒子没报这个字段）就回 song:null，PAD 显示空轨。
+app.get('/api/pad/song', (req, res) => {
+  var token = padTokenOf(req);
+  if (!token) return res.status(401).json({ error: '缺少 PAD token', code: 'PAD_UNAUTHORIZED' });
+  db.query('SELECT p.room_id FROM room_pads p WHERE p.token_hash = ? LIMIT 1',
+    [padTokenHash(token)], function (err, rows) {
+      if (err) return res.status(500).json({ error: err.message });
+      var pad = rows && rows[0];
+      if (!pad) return res.status(401).json({ error: 'PAD 未绑定或已解绑，请重新配对', code: 'PAD_REVOKED' });
+      padRoomDevice(pad.room_id, function (errD, dev) {
+        if (errD) return res.status(500).json({ error: errD.message });
+        if (!dev) return res.json({ online: false, song: null });
+        db.query('SELECT status_data FROM devices WHERE id = ?', [dev.id], function (errS, srows) {
+          if (errS) return res.status(500).json({ error: errS.message });
+          var song = null;
+          try {
+            var raw = srows && srows[0] && srows[0].status_data;
+            var st = raw ? JSON.parse(raw) : null;
+            if (st && st.song && typeof st.song === 'object') song = st.song;
+          } catch (e) { /* 心跳原文解析失败按没报处理 */ }
+          res.json({ online: dev.status === 'online', song: song });
+        });
       });
     });
 });
@@ -2843,7 +2899,7 @@ const DEVICE_ACTIONS = ['sync', 'stop', 'config', 'sync_room_materials',
                         // 受控 VJ 动作（PAD 走 POST /api/pad/command；这里留着给管理台脚本直测设备，
                         // 载荷口径见 xvj-apk/docs/control-actions.md）
                         'apply_material', 'gift_play', 'fx', 'fx_clear',
-                        'pause_all', 'resume_all', 'stop_all'];
+                        'pause_all', 'resume_all', 'stop_all', 'song_play', 'song_control'];
 app.post('/api/devices/:id/command', (req, res) => {
   const { command } = req.body;
   const deviceId = req.params.id;
@@ -4429,7 +4485,7 @@ app.get("/api/folders/notes", (req, res) => {
 //   ② 改一次全店所有房间同步、新建房间也自动带上 —— 所以按 store_name 查，不逐房间复制；
 //   ③ A/B 幕共用同一个名字 —— 主键只有 (store_name, folder)，folder 存裸编号（'01'），不带幕前缀。
 // 与 folder_notes 的区别：note 是全局一条（所有门店共用），name 是每店一条。
-const FOLDER_NUM_RE = /^(0[1-9]|[12][0-9]|30)$/; // 与工作台/预设页写死的 01~30 同一套键
+const FOLDER_NUM_RE = /^(0[1-9]|[12][0-9]|3[0-2])$/; // 工作台/预设页仍是 01~30；31/32 是派对曲库两夹（MV/音乐，2026-12-03 老板定）
 function normalizeFolderNum(v) {
   const raw = String(v === undefined || v === null ? '' : v).trim();
   const padded = /^\d{1,2}$/.test(raw) ? raw.padStart(2, '0') : raw;
@@ -4465,7 +4521,7 @@ app.put('/api/folder-names', (req, res) => {
   const st = normalizeFolderStore(body.store_name);
   if (st.error) return res.status(400).json({ error: st.error });
   const folder = normalizeFolderNum(body.folder);
-  if (!folder) return res.status(400).json({ error: 'folder 只能是 01~30' });
+  if (!folder) return res.status(400).json({ error: 'folder 只能是 01~32' });
   const nm = normalizeFolderName(body.name);
   if (nm.error) return res.status(400).json({ error: nm.error });
   const sql = nm.name

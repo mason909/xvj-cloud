@@ -1329,8 +1329,8 @@ async function lm() {
         // 所有房间：删除素材时要按房间清理映射
         s.rooms = asList(await apiGet('/api/rooms'));
         s.folders = asObj(await apiGet('/api/folders/notes'));
-        // 30个文件夹
-        s.fs = ['01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30'];
+        // 30个通用文件夹 + 派对曲库两夹（31=MV、32=音乐，2026-12-03 老板定，PAD 专用、只有这两夹出声）
+        s.fs = ['01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30','31','32'];
         // 不重置 s.f，保持用户当前选择的文件夹
         rf();
         // 只有最新调用才渲染；文件夹始终取当前值，加载中切格也不能停在旧数据
@@ -2331,16 +2331,17 @@ function _wbEditorActive() {
     return !!(s._windowEditorActive || s._cropMode || s._wpMode || s._psMode || s._logoMode || s._padMode);
 }
 /**
- * 工作台 01~30 标签条：编号（寻址锚点）/ 店级名字（仅显示，双击改）/ 本幕映射数。
+ * 工作台 01~32 标签条：编号（寻址锚点）/ 店级名字（仅显示，双击改）/ 本幕映射数。31/32 为派对曲库 MV/音乐。
  * 名字还没拉到先显示 '+'，回包后 _refreshWbTabs() 只重画这一条，不动整个工作台。
  */
 function _wbFolderTabsInner() {
     var sceneFM = s._wbSceneFM || {};
     var h = '';
-    for (var i = 1; i <= 30; i++) {
+    for (var i = 1; i <= 32; i++) {
         var f = i.toString().padStart(2, '0');
         var ms = _materialIds(sceneFM[f]);
-        var nm = (s.folderNames || {})[f] || '';
+        // 31/32 是派对曲库 MV/音乐两夹（PAD 专用，无墙板格子），没改名前先显示兜底名
+        var nm = (s.folderNames || {})[f] || (f === '31' ? 'MV' : f === '32' ? '音乐' : '');
         h += '<div class="tab ' + (s.f === f ? 'active' : '') + '" data-folder="' + f + '" onclick="sf(\'' + escJsA(f) + '\')" title="双击整块改名：本店所有房间同步（含新建），A/B 幕共用；素材仍按编号寻址">'
             + '<span class="tab-n">' + f + '</span>'
             + '<span class="tab-f">' + esc(nm || '\u00a0') + '</span>'
