@@ -86,9 +86,12 @@ body.nav-off .menu li{padding:12px 4px;text-align:center;font-size:var(--fs-meta
 .tab{position:relative;display:inline-flex;flex-direction:column;align-items:center;gap:2px;padding:8px 12px;min-width:50px;background:#2a2a2a;color:#aaa;border:1px solid #3a3a3a;border-radius:6px;cursor:pointer}
 .tab-n{font-size:var(--fs-ui);font-weight:bold}
 .tab-d{font-size:var(--fs-ui);color:#888;cursor:pointer}
+/* 文件夹名字（店级、仅显示）：夹在编号与映射数之间，超长截断，双击改名 */
+.tab-f{max-width:88px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-micro);color:#7a7a7a;cursor:pointer}
 .tab.active{background:#e94560;color:#fff;border-color:#e94560}
 /* 选中态整块翻红，副标签（文件夹备注名）还是 #888 就压在红底上糊掉了，而它正是选格子时要读的那一行 */
 .tab.active .tab-d{color:#ffd7de}
+.tab.active .tab-f{color:#ffd7de}
 .folder-del{position:absolute;right:-8px;top:-8px;background:#dc3545;color:#fff;border:none;width:24px;height:24px;border-radius:50%;cursor:pointer;font-size:var(--fs-meta);line-height:1;display:none}
 .tab:hover .folder-del{display:flex;align-items:center;justify-content:center}
 .room-dot{position:absolute;top:-4px;right:-4px;width:9px;height:9px;border-radius:50%;background:#3ddc4f;box-shadow:0 0 0 2px #1a1a1a;pointer-events:none}
@@ -1090,6 +1093,8 @@ var _PAGE_MAP = {
 var _PAGES = Object.keys(_PAGE_MAP);
 var s = {
     folders: asObj(lsJson('xfolds', {})),
+    folderNames: {},       // 店级文件夹名字 { '01':'K歌' }，只用于显示；寻址仍按编号，A/B 幕共用
+    _folderNamesStore: '', // 已拉取过名字的门店，切门店才重新请求
     p: (_PAGES.indexOf(localStorage.getItem('xp')) >= 0) ? localStorage.getItem('xp') : 'materials',
     f: localStorage.getItem('xf') || '01',
     _windowEditorActive: false,
@@ -2325,6 +2330,65 @@ function _wbSw(label, ids, on, color, onchange) {
 function _wbEditorActive() {
     return !!(s._windowEditorActive || s._cropMode || s._wpMode || s._psMode || s._logoMode || s._padMode);
 }
+/**
+ * 工作台 01~30 标签条：编号（寻址锚点）/ 店级名字（仅显示，双击改）/ 本幕映射数。
+ * 名字还没拉到先显示 '+'，回包后 _refreshWbTabs() 只重画这一条，不动整个工作台。
+ */
+function _wbFolderTabsInner() {
+    var sceneFM = s._wbSceneFM || {};
+    var h = '';
+    for (var i = 1; i <= 30; i++) {
+        var f = i.toString().padStart(2, '0');
+        var ms = _materialIds(sceneFM[f]);
+        var nm = (s.folderNames || {})[f] || '';
+        h += '<div class="tab ' + (s.f === f ? 'active' : '') + '" onclick="sf(\'' + escJsA(f) + '\')">'
+            + '<span class="tab-n">' + f + '</span>'
+            + '<span class="tab-f" title="双击改名：本店所有房间同步（含新建），A/B 幕共用；素材仍按编号寻址" ondblclick="rfn(event,\'' + escJsA(f) + '\')">' + esc(nm || '\u00a0') + '</span>'
+            + '<span class="tab-d">' + (ms.length > 0 ? ms.length : '+') + '</span></div>';
+    }
+    return h;
+}
+function _refreshWbTabs() {
+    var el = document.getElementById('wbTabs');
+    if (el) el.innerHTML = _wbFolderTabsInner();
+}
+// 按门店拉一次名字：同店切房不重复请求；迟到回包按门店比对丢弃，不会串店
+function loadFolderNames(store) {
+    var st = String(store || '').trim();
+    if (!st) { s.folderNames = {}; s._folderNamesStore = ''; return Promise.resolve(); }
+    if (s._folderNamesStore === st) return Promise.resolve();
+    s._folderNamesStore = st;
+    return apiGet('/api/folder-names?store_name=' + encodeURIComponent(st)).then(function (res) {
+        if (s._folderNamesStore !== st) return;
+        s.folderNames = asObj(res && res.names);
+        _refreshWbTabs();
+    }).catch(function () {
+        if (s._folderNamesStore === st) s._folderNamesStore = '';
+    });
+}
+// 双击标签上的名字行 → 改名（全店生效）。空名字 = 清除，标签回到裸编号。
+function rfn(e, f) {
+    e.stopPropagation();
+    var r = s.rooms.find(function (x) { return x.id === s.rf; });
+    var store = r && r.store_name;
+    if (!store) { alert('这间房还没写门店，名字没地方存：请先在房间信息里填门店名'); return; }
+    inputModal('文件夹 ' + f + ' 名字 · ' + store, '给人看的名字，留空则回到编号', (s.folderNames || {})[f] || '', function (name) {
+        fetch('/api/folder-names', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ store_name: store, folder: f, name: name })
+        }).then(function (r2) {
+            // 404/401 也带 JSON 体，必须显式判 ok 再取 error，否则失败会被当成成功画进标签
+            return r2.json().then(function (j) { return { ok: r2.ok, status: r2.status, j: j }; });
+        }).then(function (out) {
+            if (!out.ok) { alert('改名未保存：' + ((out.j && out.j.error) || ('HTTP ' + out.status))); return; }
+            if (out.j.name) s.folderNames[f] = out.j.name; else delete s.folderNames[f];
+            _refreshWbTabs();
+        }).catch(function (err) {
+            alert('改名未保存：' + err.message);
+        });
+    });
+}
 function rmDevice() {
     _syncWindowOverlays();   // 每次重绘都过一遍：窗口配置开/关、切房间都在这里收口，设备端浮层跟着走
     _syncLogoGrid();         // LOGO 辅助网格同款收敛：LOGO 页开/关（含被其它模式顶掉）、切房间都在这里收口
@@ -2433,14 +2497,9 @@ function rmDevice() {
         sceneFM = (_rc2.scenes && _rc2.scenes[curS] && _rc2.scenes[curS].folder_mappings) || {};
     } catch(e) {}
     
-    h += '<div class="tabs" style="margin-top:10px;' + hideTabs + '">';
-    for (var i = 1; i <= 30; i++) {
-        var f = i.toString().padStart(2, '0');
-        var act = s.f === f ? 'active' : '';
-        var ms = _materialIds(sceneFM[f]);
-        h += '<div class="tab ' + act + '" onclick="sf(\'' + f + '\')"><span class="tab-n">' + f + '</span><span class="tab-d">' + (ms.length > 0 ? ms.length : '+') + '</span></div>';
-    }
-    h += '</div>';
+    s._wbSceneFM = sceneFM;   // 名字回包/改名后只重画标签条，靠这份草稿
+    loadFolderNames(r.store_name);
+    h += '<div class="tabs" id="wbTabs" style="margin-top:10px;' + hideTabs + '">' + _wbFolderTabsInner() + '</div>';
     // Phase2: 窗口编辑器区域（文件夹tab下方或替代）
     h += '<div id="winEditorArea" style="display:' + (s._windowEditorActive ? 'block' : 'none') + '"></div>';
     // 同步按钮已并入下方「已映射素材」工具条，与映射按钮同一行

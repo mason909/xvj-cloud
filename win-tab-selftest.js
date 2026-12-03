@@ -146,9 +146,9 @@ const tick = () => new Promise(r => setTimeout(r, 0));
     };
     const pages = ['materials', 'devices'];
     const pageMap = { materials: { el: 'pm', title: '素材管理' }, devices: { el: 'pd', title: '客户管理' } };
-    new Function('s', '_PAGES', '_PAGE_MAP', 'document', 'localStorage', 'flushAutoSync', '_syncWindowOverlays', 'ub', 'ld', 'lr', 'pd', 'setInterval', 'clearInterval', 'box',
+    new Function('s', '_PAGES', '_PAGE_MAP', 'document', 'localStorage', 'flushAutoSync', '_syncWindowOverlays', 'ub', 'ld', 'lr', 'pd', 'setInterval', 'clearInterval', '_ensureRoomDotPoll', 'box',
       grab('sp') + '\nbox.sp=sp;')
-      (s, pages, pageMap, doc, { setItem: function () {}, getItem: function () { return ''; } }, function () {}, function () {}, function () {}, function () { loads++; }, function () { loads++; }, function () {}, function () { return 1; }, function () {}, box);
+      (s, pages, pageMap, doc, { setItem: function () {}, getItem: function () { return ''; } }, function () {}, function () {}, function () {}, function () { loads++; }, function () { loads++; }, function () {}, function () { return 1; }, function () {}, function () { return 1; }, box);
     box.sp('devices');
     eq('点击当前页不重复初始化', loads, 0);
     box.sp('devices', true);

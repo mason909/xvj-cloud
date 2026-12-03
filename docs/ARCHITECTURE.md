@@ -326,11 +326,11 @@ GET / OPTIONS / HEAD 默认开放（设备清单等公开只读接口供设备�
 |---|---|
 | 素材 | `GET /api/materials` · `GET /api/materials/:id/usage` · `DELETE /api/materials/:id` · `POST /api/upload` |
 | 预设 | `GET/POST /api/preset/materials` · `GET /api/preset/materials/:id/usage` · `DELETE /api/preset/materials/:id` |
-| 文件夹 | `GET/POST /api/folders` · `DELETE /api/folders/:name` · `POST /api/folders/note` · `GET /api/folders/notes` |
+| 文件夹 | `GET/POST /api/folders` · `DELETE /api/folders/:name` · `POST /api/folders/note` · `GET /api/folders/notes` · `GET/PUT /api/folder-names`（店级名字，按 `store_name` 存一份） |
 | 客户 | `GET/POST /api/stores` · `PUT/DELETE /api/stores/:name` |
 | 房间 | `GET/POST /api/rooms` · `GET/PUT/DELETE /api/rooms/:id` · `PUT /api/rooms/:id/windows` |
 | 房间素材 | `GET /api/room-materials-v2/:roomId`（设备清单出口） · `POST /api/rooms/:id/sync` · `DELETE /api/rooms/:roomId/materials/:materialId` |
-| PAD 签权/命令 | `POST /api/pad/bind` · `POST /api/pad/heartbeat` · `POST /api/pad/command`（**免管理凭据，凭配对码/token**，注册在写接口闸门前） · `GET /api/rooms/:id/pad` · `POST /api/rooms/:id/pad/pair` · `DELETE /api/rooms/:id/pad` · `PUT /api/rooms/:id/pad/ota` |
+| PAD 签权/命令 | `POST /api/pad/bind` · `POST /api/pad/heartbeat` · `POST /api/pad/command`（**免管理凭据，凭配对码/token**，注册在写接口闸门前） · `GET /api/pad/folders`（同套 token；按房间门店回文件夹名字） · `GET /api/rooms/:id/pad` · `POST /api/rooms/:id/pad/pair` · `DELETE /api/rooms/:id/pad` · `PUT /api/rooms/:id/pad/ota` |
 | PAD 版本/OTA | `GET /api/pad-versions` · `POST /api/pad-versions/upload`（管理台鉴权；与盒子 `apk_versions` 完全分开） |
 | 试播 | `POST /api/rooms/:id/preview` · `POST /api/rooms/:id/preview/stop` |
 | 设备 | `GET /api/devices` · `DELETE /api/devices/:id` · `POST /api/devices/:id/block` · `POST /api/devices/:id/command` · `POST /api/devices/:id/authorize` · `POST /api/devices/:id/deauthorize` · `POST /api/devices/:id/bind-room` · `GET /api/unregistered` |
@@ -418,7 +418,8 @@ JSON 合法性 → scenes 脏键过滤 → 顶层键「incoming 覆盖、其余�
 | `stores` | 客户/店铺 |
 | `devices` | 设备注册表（`authorized` / `status` / `room_id` / `fingerprint`） |
 | `default_materials` | 默认（欢迎）素材 |
-| `folder_notes` | 文件夹备注 |
+| `folder_notes` | 文件夹备注（全局一条，所有门店共用） |
+| `folder_names` | 文件夹名字（**店级**，主键 `(store_name, folder)`）。只给人看、寻址仍按 01~30 裸编号，A/B 幕共用；读时按房间 `store_name` 查，不往 `rooms.config` 复制，所以全店（含新建房间）天然同步 |
 | `operation_logs` | 控制台操作审计（`logAction` 写入，**每小时清理 30 天前**） |
 | `device_logs` | 设备日志（MQTT log 主题上报，按设备分区留 2000 条） |
 | `apk_versions` | 盒子 OTA 包（含 `md5`） |

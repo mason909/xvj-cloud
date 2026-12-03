@@ -46,7 +46,9 @@ function mkEnv(tabs) {
     tabs: tabs || [],
     doc: {
       querySelectorAll: function(sel) { return sel === '#df .tab[data-room]' ? env.tabs : []; },
-      createElement: function() { return { className: '', parentNode: null }; }
+      createElement: function() { return { className: '', parentNode: null }; },
+      hidden: false,
+      addEventListener: function() {}
     },
     s: { p: 'devices' },
     apiGet: async function() {
@@ -71,7 +73,7 @@ const dotsOf = (tab) => tab.children.filter(c => c.className === 'room-dot').len
   eq('CSS .room-dot 存在', /\.room-dot\{/.test(src), true);
   eq('悬停让位给删除 ×', /\.tab:hover \.room-dot\{display:none\}/.test(src), true);
   eq('房间 tab 带 data-room', /class="tab ' \+ act \+ '" data-room="/.test(src), true);
-  eq('30s 轮询已接', /setInterval\(refreshRoomDots, 30000\)/.test(src), true);
+  eq('10s 轮询已接（_ensureRoomDotPoll 单拍，慢回包不叠加）', /setInterval\(refreshRoomDots, 10000\)/.test(src), true);
   eq('rd() 重绘后立刻补点', /document\.getElementById\('df'\)\.innerHTML = h;\s*\n\s*applyRoomDots\(\);/.test(src), true);
 
   // 在线判定：只认已授权 + online + room_id

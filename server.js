@@ -1985,6 +1985,29 @@ app.post('/api/pad/command', (req, res) => {
     });
 });
 
+// 【S-10h】 PAD 拉取本店文件夹名字 // GET /api/pad/folders
+// 只回名字，不回编号以外的寻址信息：PAD 的素材夹仍然按 01~30 编号寻址。
+// 走独立路由而不是塞进 /api/room-materials-v2 —— 那个回包的消费方（盒子/PAD）都在按目录键遍历值，
+// 多一个非数组键就会把它们里的循环打挂。
+app.get('/api/pad/folders', (req, res) => {
+  var token = padTokenOf(req);
+  if (!token) return res.status(401).json({ error: '缺少 PAD token', code: 'PAD_UNAUTHORIZED' });
+  db.query('SELECT r.store_name FROM room_pads p JOIN rooms r ON r.id = p.room_id WHERE p.token_hash = ? LIMIT 1',
+    [padTokenHash(token)], function (err, rows) {
+      if (err) return res.status(500).json({ error: err.message });
+      var pad = rows && rows[0];
+      if (!pad) return res.status(401).json({ error: 'PAD 未绑定或已解绑，请重新配对', code: 'PAD_REVOKED' });
+      var store = String(pad.store_name || '');
+      if (!store) return res.json({ store_name: '', names: {} });
+      db.query('SELECT folder, name FROM folder_names WHERE store_name = ?', [store], function (errF, frows) {
+        if (errF) return res.status(500).json({ error: errF.message });
+        var names = {};
+        (frows || []).forEach(function (x) { if (x.name) names[x.folder] = x.name; });
+        res.json({ store_name: store, names: names });
+      });
+    });
+});
+
 // 写操作统一要求凭据（会话 cookie 或 x-api-key）；GET/OPTIONS/HEAD 全开放。
 // 设备侧确实只做 GET（/api/config、/api/room-materials-v2），其余通信全走 MQTT；
 // 但 POST /api/device/version 与 POST /api/log 也是写接口，同样要带 key —— 现有 APK 不调它们
@@ -4400,6 +4423,62 @@ app.get("/api/folders/notes", (req, res) => {
     });
 });
 
+// 【S-10g】 文件夹名字（店级，全店同步）// GET /api/folder-names?store_name=xxx
+// 三条口径（2026-12-03 老板定）：
+//   ① 名字只用于人类识别，寻址仍按 01~30 编号 —— 所以名字不进 rooms.config、不参与任何 key；
+//   ② 改一次全店所有房间同步、新建房间也自动带上 —— 所以按 store_name 查，不逐房间复制；
+//   ③ A/B 幕共用同一个名字 —— 主键只有 (store_name, folder)，folder 存裸编号（'01'），不带幕前缀。
+// 与 folder_notes 的区别：note 是全局一条（所有门店共用），name 是每店一条。
+const FOLDER_NUM_RE = /^(0[1-9]|[12][0-9]|30)$/; // 与工作台/预设页写死的 01~30 同一套键
+function normalizeFolderNum(v) {
+  const raw = String(v === undefined || v === null ? '' : v).trim();
+  const padded = /^\d{1,2}$/.test(raw) ? raw.padStart(2, '0') : raw;
+  return FOLDER_NUM_RE.test(padded) ? padded : null;
+}
+function normalizeFolderName(v) {
+  if (typeof v !== 'string') return { error: 'name 必须是字符串' };
+  const s = v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  if (s.length > 24) return { error: '名字最长 24 字' };
+  return { name: s };
+}
+function normalizeFolderStore(v) {
+  const s = String(v === undefined || v === null ? '' : v).trim();
+  if (!s) return { error: 'need store_name' };
+  if (s.length > 100) return { error: 'store_name 最长 100 字' };
+  return { store: s };
+}
+
+app.get('/api/folder-names', (req, res) => {
+  const st = normalizeFolderStore(req.query.store_name);
+  if (st.error) return res.status(400).json({ error: st.error });
+  db.query('SELECT folder, name FROM folder_names WHERE store_name = ?', [st.store], (err, rows) => {
+    if (err) return res.status(500).json({ error: err.message });
+    const names = {};
+    (rows || []).forEach(r => { if (r.name) names[r.folder] = r.name; });
+    res.json({ store_name: st.store, names });
+  });
+});
+
+// 改名 = 全店生效：这里只写一行，不去遍历房间。空名字按「清除」处理，标签回到裸编号。
+app.put('/api/folder-names', (req, res) => {
+  const body = req.body || {};
+  const st = normalizeFolderStore(body.store_name);
+  if (st.error) return res.status(400).json({ error: st.error });
+  const folder = normalizeFolderNum(body.folder);
+  if (!folder) return res.status(400).json({ error: 'folder 只能是 01~30' });
+  const nm = normalizeFolderName(body.name);
+  if (nm.error) return res.status(400).json({ error: nm.error });
+  const sql = nm.name
+    ? 'INSERT INTO folder_names (store_name, folder, name) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = ?'
+    : 'DELETE FROM folder_names WHERE store_name = ? AND folder = ?';
+  const args = nm.name ? [st.store, folder, nm.name, nm.name] : [st.store, folder];
+  db.query(sql, args, (err) => {
+    if (err) return res.status(500).json({ error: err.message });
+    logAction('update', 'folder_name', { store_name: st.store, folder, name: nm.name });
+    res.json({ success: true, store_name: st.store, folder, name: nm.name });
+  });
+});
+
 // ==================== 素材同步 v2：同时查 materials + preset_materials ====================
 // 修复: 房间 folder_mappings 存的是 preset_materials ID，但旧 API 只查 materials 表，导致 APK 拿到空列表
 
@@ -5244,8 +5323,8 @@ app.listen(PORT, () => {
 });
 
 /**
- * 【S-01】数据库初始化 —— app.listen 之后才调用，建 8 张表：
- *   devices / materials / preset_materials / folder_notes / operation_logs / apk_versions / device_versions / room_pads
+ * 【S-01】数据库初始化 —— app.listen 之后才调用，建 9 张表：
+ *   devices / materials / preset_materials / folder_notes / folder_names / operation_logs / apk_versions / device_versions / room_pads
  * 幂等性说明：
  *   - CREATE TABLE IF NOT EXISTS 对"表已存在、但缺新列"毫无作用，所以加列一律靠显式
  *     ALTER TABLE ... ADD COLUMN，靠 catch 掉 ER_DUP_FIELDNAME 来幂等（见下面 apk_versions.md5）。
@@ -5323,6 +5402,17 @@ function initDatabase() {
       CREATE TABLE IF NOT EXISTS folder_notes (
         folder VARCHAR(10) PRIMARY KEY,
         note VARCHAR(255)
+      )
+    `),
+    // 文件夹名字（店级）：只给人看，寻址仍按 01~30 编号；主键不含幕，所以 A/B 天然共用一个名字。
+    // 读的时候按房间所属门店查，不往 rooms.config 里复制 —— 新建房间因此自动继承，改名也不用遍历房间。
+    ddl(`
+      CREATE TABLE IF NOT EXISTS folder_names (
+        store_name VARCHAR(100) NOT NULL,
+        folder VARCHAR(10) NOT NULL,
+        name VARCHAR(64) NOT NULL,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (store_name, folder)
       )
     `),
     ddl(`
