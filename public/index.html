@@ -1445,6 +1445,9 @@ function rm() {
         var thumb = '';
         if (x.type === 'video') {
             thumb = x.thumbnail ? '<img src="' + escA(x.thumbnail) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">▶</div>';
+        } else if (x.type === 'audio') {
+            // 派对曲库（31/32）的音频行：没有首帧可取，给音符占位；单击走 _pvKind 的 audio 预览，能直接听
+            thumb = '<div class="card-thumb">♪</div>';
         } else {
             thumb = x.url ? '<img src="' + escA(x.url) + '" loading="lazy" decoding="async" alt="">' : '<div class="card-thumb">?</div>';
         }
@@ -2610,7 +2613,9 @@ function rmDevice() {
             var onDevice = _pvOnDevice(name) || _pvOnDevice(m.url);
             var type = m.type || (onDevice ? 'video' : 'image');
             var thumbUrl = m.thumbnail ? (m.thumbnail.startsWith('/') ? m.thumbnail : m.thumbnail) : null;
-            var t = type === 'video' ? (thumbUrl ? '<img src="' + escA(thumbUrl) + '">' : '<div class="card-thumb">▶</div>') : (m.url ? '<img src="' + escA(m.url) + '">' : '<div class="card-thumb">?</div>');
+            var t = type === 'video' ? (thumbUrl ? '<img src="' + escA(thumbUrl) + '">' : '<div class="card-thumb">▶</div>')
+                : type === 'audio' ? '<div class="card-thumb">♪</div>'
+                : (m.url ? '<img src="' + escA(m.url) + '">' : '<div class="card-thumb">?</div>');
             t += _resolutionBadge(m.resolution);
             var playable = onDevice;
             h2 += '<div class="card"' + (playable

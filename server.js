@@ -395,6 +395,12 @@ function hasVideoExt(name) {
   const s = String(name == null ? '' : name).toLowerCase();
   return VIDEO_EXT.some(e => s.endsWith('.' + e));
 }
+/**
+ * 派对曲库（31/32）专用音频扩展名 —— 与盒子 MainActivity.AUDIO_EXTS、PAD 点歌列表同源三端一份。
+ * 只放行给曲库两夹（UPLOAD_AUDIO_EXT + songFolderNum 两处消费）：素材链 1~30 传上去盒子也不会播，
+ * 纯死重，所以别的目录照旧拒。预览链（_pvKind）早就认 audio，不用动。
+ */
+const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'];
 
 /** 是不是"普通对象"（排掉 null / 数组 / 字符串数字这些 typeof 也骗人的形状） */
 function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
@@ -3964,6 +3970,12 @@ const multer = require('multer');
 // 安全约定：磁盘文件名服务端生成（时间戳+uuid+清洗后的 ASCII 基名），原始文件名只存 DB
 const UPLOAD_VIDEO_EXT = VIDEO_EXT.map(e => '.' + e);   // 表在文件顶部的 VIDEO_EXT（设备播放链同源）
 const UPLOAD_IMAGE_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+const UPLOAD_AUDIO_EXT = AUDIO_EXT.map(e => '.' + e);   // 只给派对曲库 31/32（表在文件顶部的 AUDIO_EXT，盒子 AUDIO_EXTS 同源）
+/** PAD 点歌曲库两夹：31=MV（画面+声音）、32=音乐（只出声）——与 PAD_SONG_FOLDERS 同一口径 */
+function songFolderNum(name) {
+  const n = String(name == null ? '' : name).trim().replace(/^[A-Za-z]+/, '').replace(/^0+(?=\d)/, '');
+  return n === '31' || n === '32' ? n : null;
+}
 const UPLOAD_MAX_SIZE = 500 * 1024 * 1024;
 
 function uploadFolderOf(req) {
@@ -4254,9 +4266,13 @@ app.post("/api/upload", (req, res) => {
       let type = null;
       if (UPLOAD_VIDEO_EXT.includes(ext)) type = "video";
       else if (UPLOAD_IMAGE_EXT.includes(ext)) type = "image";
+      // 音频只收进派对曲库两夹（31/32）：传去 1~30 盒子也不播，纯死重，不如当场说清
+      else if (UPLOAD_AUDIO_EXT.includes(ext) && songFolderNum(folder)) type = "audio";
       if (!type) {
         safeUnlink(req.file.path);
-        return respond(400, { error: "unsupported file type: " + ext });
+        return respond(400, { error: UPLOAD_AUDIO_EXT.includes(ext)
+          ? '音频素材只允许传到派对曲库夹（31=MV、32=音乐）：' + ext
+          : 'unsupported file type: ' + ext });
       }
 
       const url = "/uploads/" + folder + "/" + req.file.filename;
