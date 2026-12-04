@@ -231,7 +231,16 @@ const run = async (env) => { await env.copy(); await new Promise(r => setTimeout
 
   env = mkEnv({ f: '99', rooms: { cur: room({ id: 'cur', scenes: { A: { folder_mappings: {} }, B: { folder_mappings: {} } } }) } });
   await run(env);
-  eq('非法文件夹直接拦', { gets: env.gets.length, alert: env.alerts[0] }, { gets: 0, alert: '请先在上方选择一个素材文件夹标签（01-30）' });
+  eq('非法文件夹直接拦', { gets: env.gets.length, alert: env.alerts[0] }, { gets: 0, alert: '请先在上方选择一个素材文件夹标签（01-35）' });
+
+  // 31~35（MTV/前场/中场/后场/定制）与 01~30 一样是合法标签：以前误按 01-30 校验，这五夹根本复制不了
+  env = mkEnv({ f: '31', rooms: {
+    cur: room({ id: 'cur', scenes: { A: { folder_mappings: { '31': ['mtv1'] } }, B: { folder_mappings: {} } } }),
+    r2: room({ id: 'r2', scenes: { A: { folder_mappings: {} }, B: { folder_mappings: {} } } }),
+    r3: room({ id: 'r3', scenes: { A: { folder_mappings: {} }, B: { folder_mappings: {} } } })
+  } });
+  await run(env);
+  eq('31~35 放行不拦', { ok: env.alerts.length === 1 && /^已把 31 文件夹/.test(env.alerts[0]), copied: env.puts.map(p => p.cfg.scenes.A.folder_mappings['31']) }, { ok: true, copied: [['mtv1'], ['mtv1']] });
 
   // 7) 本店只有自己 → 明确提示
   env = mkEnv({

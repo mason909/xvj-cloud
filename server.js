@@ -1886,10 +1886,11 @@ const PAD_ACTION_ALLOW = ['apply_material', 'gift_play', 'fx', 'fx_clear',
 const PAD_FX_KINDS = ['BLACKOUT', 'STROBE', 'ROTATE', 'ZOOM', 'LOOP', 'SPEED', 'COLOR', 'BOUNCE', 'STROBE_COLOR'];
 // all = 主副屏都切（PAD 0.1.29 起的唯一口径）；main/second 留给旧版 PAD 兼容
 const PAD_MATERIAL_TARGETS = ['all', 'main', 'second'];
-// 派对点歌（2026-12-03 老板定）：曲库存在盒子本机，folder 31=MV（画面+声音）、32=音乐（只出声）。
-// 这两夹是 PAD 专用有声夹，与墙板/DMX 的 1~30 格子、素材竖轨的 01~10 都不交叠，只经这里的显式编号到达。
-const PAD_SONG_FOLDERS = [31, 32];
-const PAD_SONG_OPS = ['pause', 'resume', 'next', 'prev', 'stop', 'volume', 'seek'];
+// 派对点歌（2026-12-03 老板定，2026-12-04 按样张扩成五大板块）：曲库存在盒子本机，
+// 31=MTV、32=前场、33=中场、34=后场、35=定制（板块名可由 folder_names 改，寻址恒按编号）。
+// 这五夹是 PAD 专用有声夹，与墙板/DMX 的 1~30 格子、素材竖轨的 01~10 都不交叠，只经这里的显式编号到达。
+const PAD_SONG_FOLDERS = [31, 32, 33, 34, 35];
+const PAD_SONG_OPS = ['pause', 'resume', 'next', 'prev', 'stop', 'volume', 'seek', 'loop'];
 const PAD_CMD_ACK_MS = 2000;
 const padCmdPending = new Map();   // cmd_id -> { res, timer, pad_id, device_id }
 const padCmdRate = new Map();      // pad_id -> { n, at }，1s 窗口
@@ -1957,19 +1958,35 @@ app.post('/api/pad/command', (req, res) => {
   }
   var songOp = '';
   var songValue = 0;
+  var songQueue = null;
   if (action === 'song_play') {
     if (scene !== 'A' && scene !== 'B') return res.status(400).json({ error: 'scene 只能是 A/B', code: 'CONFLICT' });
-    if (PAD_SONG_FOLDERS.indexOf(folder) === -1) return res.status(400).json({ error: '点歌 folder 只能是 31/32', code: 'CONFLICT' });
+    if (PAD_SONG_FOLDERS.indexOf(folder) === -1) return res.status(400).json({ error: '点歌 folder 只能是 31~35', code: 'CONFLICT' });
     if (!material) return res.status(400).json({ error: 'material 文件名不合法', code: 'CONFLICT' });
+    // 队列顺序由 PAD 定（置顶就是把某支排到第 1 位）：只收合法文件名，有脏项整份拒，
+    // 绝不半截下发 —— 盒子会拿这份顺序当播放队列，缺项等于悄悄改掉用户的排序。
+    if (body.queue !== undefined) {
+      if (!Array.isArray(body.queue) || body.queue.length > 500) {
+        return res.status(400).json({ error: 'queue 必须是不超过 500 项的数组', code: 'CONFLICT' });
+      }
+      var queue = [];
+      for (var qi = 0; qi < body.queue.length; qi++) {
+        var qn = padMaterialName(body.queue[qi]);
+        if (!qn) return res.status(400).json({ error: 'queue 里有不合法的文件名', code: 'CONFLICT' });
+        queue.push(qn);
+      }
+      songQueue = queue;
+    }
   }
   if (action === 'song_control') {
     songOp = String(body.op || '').toLowerCase();
     if (PAD_SONG_OPS.indexOf(songOp) === -1) return res.status(400).json({ error: 'song_control.op 不支持: ' + songOp, code: 'CONFLICT' });
-    if (songOp === 'volume' || songOp === 'seek') {
+    if (songOp === 'volume' || songOp === 'seek' || songOp === 'loop') {
       songValue = Number(body.value);
       if (!Number.isFinite(songValue)) return res.status(400).json({ error: 'value 必须是数字', code: 'CONFLICT' });
       if (songOp === 'volume' && (songValue < 0 || songValue > 100)) return res.status(400).json({ error: 'volume 只能是 0~100', code: 'CONFLICT' });
       if (songOp === 'seek' && songValue < 0) return res.status(400).json({ error: 'seek 不能为负', code: 'CONFLICT' });
+      if (songOp === 'loop' && songValue !== 0 && songValue !== 1) return res.status(400).json({ error: 'loop 只能是 0/1', code: 'CONFLICT' });
     }
   }
 
@@ -1994,9 +2011,10 @@ app.post('/api/pad/command', (req, res) => {
           cmd.kind = fxKind; cmd.value = fxValue;
         } else if (action === 'song_play') {
           cmd.scene = scene; cmd.folder = folder; cmd.material = material;
+          if (songQueue) cmd.queue = songQueue;
         } else if (action === 'song_control') {
           cmd.op = songOp;
-          if (songOp === 'volume' || songOp === 'seek') cmd.value = songValue;
+          if (songOp === 'volume' || songOp === 'seek' || songOp === 'loop') cmd.value = songValue;
         }
         var timer = setTimeout(function () {
           settlePadCmd(cmdId, { ok: false, err: 'TIMEOUT', cmd_id: cmdId, rev: null }, 200);
@@ -2019,7 +2037,7 @@ app.post('/api/pad/command', (req, res) => {
 });
 
 // 【S-10h】 PAD 拉取本店文件夹名字 // GET /api/pad/folders
-// 只回名字，不回编号以外的寻址信息：PAD 的素材夹仍按编号寻址（01~30 通用，31/32 是派对曲库 MV/音乐两夹）。
+// 只回名字，不回编号以外的寻址信息：PAD 的素材夹仍按编号寻址（01~30 通用，31~35 是派对曲库五夹）。
 // 走独立路由而不是塞进 /api/room-materials-v2 —— 那个回包的消费方（盒子/PAD）都在按目录键遍历值，
 // 多一个非数组键就会把它们里的循环打挂。
 app.get('/api/pad/folders', (req, res) => {
@@ -2045,6 +2063,16 @@ app.get('/api/pad/folders', (req, res) => {
 // 读执行盒心跳整段原文 status_data 里的 song 字段（盒子在播点歌曲时捎带：folder/material/position_ms/duration_ms/playing）。
 // 心跳 30s 一段，这不是实时进度：进度条由 PAD 本地按 duration 推算，本端点只用于进派对页/断线重连时校准一次。
 // 设备没在播（或旧版盒子没报这个字段）就回 song:null，PAD 显示空轨。
+// pins 是本店置顶清单（新的在前），PAD 靠它把置顶曲排到队列前头再随 song_play 整份下发。
+function padSongPins(roomId, cb) {
+  db.query('SELECT folder, filename, pinned_at FROM song_pins WHERE room_id = ? ORDER BY pinned_at DESC, filename ASC',
+    [roomId], function (err, rows) {
+      if (err) return cb(err);
+      cb(null, (rows || []).map(function (r) {
+        return { folder: Number(r.folder), filename: r.filename, pinned_at: r.pinned_at };
+      }));
+    });
+}
 app.get('/api/pad/song', (req, res) => {
   var token = padTokenOf(req);
   if (!token) return res.status(401).json({ error: '缺少 PAD token', code: 'PAD_UNAUTHORIZED' });
@@ -2053,20 +2081,58 @@ app.get('/api/pad/song', (req, res) => {
       if (err) return res.status(500).json({ error: err.message });
       var pad = rows && rows[0];
       if (!pad) return res.status(401).json({ error: 'PAD 未绑定或已解绑，请重新配对', code: 'PAD_REVOKED' });
-      padRoomDevice(pad.room_id, function (errD, dev) {
-        if (errD) return res.status(500).json({ error: errD.message });
-        if (!dev) return res.json({ online: false, song: null });
-        db.query('SELECT status_data FROM devices WHERE id = ?', [dev.id], function (errS, srows) {
-          if (errS) return res.status(500).json({ error: errS.message });
-          var song = null;
-          try {
-            var raw = srows && srows[0] && srows[0].status_data;
-            var st = raw ? JSON.parse(raw) : null;
-            if (st && st.song && typeof st.song === 'object') song = st.song;
-          } catch (e) { /* 心跳原文解析失败按没报处理 */ }
-          res.json({ online: dev.status === 'online', song: song });
+      padSongPins(pad.room_id, function (errP, pins) {
+        if (errP) return res.status(500).json({ error: errP.message });
+        padRoomDevice(pad.room_id, function (errD, dev) {
+          if (errD) return res.status(500).json({ error: errD.message });
+          if (!dev) return res.json({ online: false, song: null, pins: pins });
+          db.query('SELECT status_data FROM devices WHERE id = ?', [dev.id], function (errS, srows) {
+            if (errS) return res.status(500).json({ error: errS.message });
+            var song = null;
+            try {
+              var raw = srows && srows[0] && srows[0].status_data;
+              var st = raw ? JSON.parse(raw) : null;
+              if (st && st.song && typeof st.song === 'object') song = st.song;
+            } catch (e) { /* 心跳原文解析失败按没报处理 */ }
+            res.json({ online: dev.status === 'online', song: song, pins: pins });
+          });
         });
       });
+    });
+});
+
+// 置顶/取消置顶 // POST /api/pad/song/pin（Bearer PAD token）
+// 置顶只改「谁排前面」，不改盒子本地文件；PAD 每次点歌都把整份队列顺序随 song_play 下发，
+// 所以这里只存清单、不发命令 —— 盒子没在播时置顶同样生效，下一次点歌即按新顺序走。
+// 必须注册在下面那道写接口闸门之前（PAD 没有管理会话/API key）。
+app.post('/api/pad/song/pin', (req, res) => {
+  var token = padTokenOf(req);
+  if (!token) return res.status(401).json({ error: '缺少 PAD token', code: 'PAD_UNAUTHORIZED' });
+  var body = req.body || {};
+  var folder = parseInt(body.folder, 10);
+  var filename = padMaterialName(body.filename);
+  var pinned = body.pinned !== false && body.pinned !== 0;
+  if (PAD_SONG_FOLDERS.indexOf(folder) === -1) return res.status(400).json({ error: '点歌 folder 只能是 31~35', code: 'CONFLICT' });
+  if (!filename) return res.status(400).json({ error: 'filename 不合法', code: 'CONFLICT' });
+  db.query('SELECT p.id, p.room_id FROM room_pads p WHERE p.token_hash = ? LIMIT 1',
+    [padTokenHash(token)], function (err, rows) {
+      if (err) return res.status(500).json({ error: err.message });
+      var pad = rows && rows[0];
+      if (!pad) return res.status(401).json({ error: 'PAD 未绑定或已解绑，请重新配对', code: 'PAD_REVOKED' });
+      var done = function (e2) {
+        if (e2) return res.status(500).json({ error: e2.message });
+        padSongPins(pad.room_id, function (errP, pins) {
+          if (errP) return res.status(500).json({ error: errP.message });
+          res.json({ ok: true, pinned: pinned, pins: pins });
+        });
+      };
+      if (pinned) {
+        db.query('INSERT INTO song_pins (room_id, folder, filename, pinned_at) VALUES (?,?,?,NOW()) ' +
+          'ON DUPLICATE KEY UPDATE pinned_at = NOW()', [pad.room_id, String(folder), filename], done);
+      } else {
+        db.query('DELETE FROM song_pins WHERE room_id = ? AND folder = ? AND filename = ?',
+          [pad.room_id, String(folder), filename], done);
+      }
     });
 });
 
@@ -3970,11 +4036,11 @@ const multer = require('multer');
 // 安全约定：磁盘文件名服务端生成（时间戳+uuid+清洗后的 ASCII 基名），原始文件名只存 DB
 const UPLOAD_VIDEO_EXT = VIDEO_EXT.map(e => '.' + e);   // 表在文件顶部的 VIDEO_EXT（设备播放链同源）
 const UPLOAD_IMAGE_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
-const UPLOAD_AUDIO_EXT = AUDIO_EXT.map(e => '.' + e);   // 只给派对曲库 31/32（表在文件顶部的 AUDIO_EXT，盒子 AUDIO_EXTS 同源）
-/** PAD 点歌曲库两夹：31=MV（画面+声音）、32=音乐（只出声）——与 PAD_SONG_FOLDERS 同一口径 */
+const UPLOAD_AUDIO_EXT = AUDIO_EXT.map(e => '.' + e);   // 只给派对曲库 31~35（表在文件顶部的 AUDIO_EXT，盒子 AUDIO_EXTS 同源）
+/** PAD 点歌曲库五夹：31=MTV、32=前场、33=中场、34=后场、35=定制 —— 与 PAD_SONG_FOLDERS 同一口径 */
 function songFolderNum(name) {
   const n = String(name == null ? '' : name).trim().replace(/^[A-Za-z]+/, '').replace(/^0+(?=\d)/, '');
-  return n === '31' || n === '32' ? n : null;
+  return /^3[1-5]$/.test(n) ? n : null;
 }
 const UPLOAD_MAX_SIZE = 500 * 1024 * 1024;
 
@@ -4094,6 +4160,39 @@ function execFileAsync(cmd, args) {
       { timeout: 120000, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout) => err ? reject(err) : resolve(stdout));
   });
+}
+
+// 时长（毫秒）：派对页每支曲子要显示时长，而盒子心跳里的 duration 只在播的时候才有，
+// 所以曲库素材入库时用 ffprobe 算一次存下来。探测失败返回 null，不阻断上传。
+async function probeDurationMs(filePath) {
+  try {
+    const out = await execFileAsync('ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath]);
+    const sec = parseFloat(String(out).trim());
+    if (!Number.isFinite(sec) || sec <= 0) return null;
+    return Math.round(sec * 1000);
+  } catch (e) { return null; }
+}
+
+// 曲库时长回填：duration_ms 是后加的列，存量的 31~35 素材入库时没算过，缺时长的曲子派对页只能显示 "--"。
+// 只补曲库五夹里为空的行，补完即止，之后每次启动只是一次空查询。
+function backfillSongDurations() {
+  db.query("SELECT id, url FROM materials WHERE duration_ms IS NULL AND folder REGEXP '^[A-Za-z]*0*3[1-5]$' LIMIT 200",
+    function (err, rows) {
+      if (err) return console.warn('⚠️ 曲库时长回填查询失败:', err.message);
+      if (!rows || !rows.length) return;
+      (async () => {
+        let filled = 0;
+        for (const row of rows) {
+          const p = resolveUploadPath(row.url);
+          const ms = p ? await probeDurationMs(p) : null;
+          if (!ms) continue;
+          await new Promise(resolve => db.query('UPDATE materials SET duration_ms = ? WHERE id = ?', [ms, row.id], () => resolve()));
+          filled++;
+        }
+        console.log('✅ 曲库时长回填:', filled, '/', rows.length, '只');
+      })().catch(e => console.warn('⚠️ 曲库时长回填失败:', e.message));
+    });
 }
 
 // moov 在文件尾的 mp4/mov（相机与多数压制工具的默认）要播放器多发一次 Range 请求取尾部索引才能起播。
@@ -4222,7 +4321,7 @@ app.post("/api/upload", (req, res) => {
   if (!folder) return res.status(400).json({ error: "invalid folder" });
   acquireFolderLock(folder, release => {
     let settled = false, cancelled = false, released = false, insertStarted = false;
-    let thumbnail = null, resolution = null;
+    let thumbnail = null, resolution = null, durationMs = null;
     const releaseOnce = () => {
       if (released) return;
       released = true;
@@ -4266,12 +4365,12 @@ app.post("/api/upload", (req, res) => {
       let type = null;
       if (UPLOAD_VIDEO_EXT.includes(ext)) type = "video";
       else if (UPLOAD_IMAGE_EXT.includes(ext)) type = "image";
-      // 音频只收进派对曲库两夹（31/32）：传去 1~30 盒子也不播，纯死重，不如当场说清
+      // 音频只收进派对曲库五夹（31~35）：传去 1~30 盒子也不播，纯死重，不如当场说清
       else if (UPLOAD_AUDIO_EXT.includes(ext) && songFolderNum(folder)) type = "audio";
       if (!type) {
         safeUnlink(req.file.path);
         return respond(400, { error: UPLOAD_AUDIO_EXT.includes(ext)
-          ? '音频素材只允许传到派对曲库夹（31=MV、32=音乐）：' + ext
+          ? '音频素材只允许传到派对曲库夹（31~35）：' + ext
           : 'unsupported file type: ' + ext });
       }
 
@@ -4292,9 +4391,9 @@ app.post("/api/upload", (req, res) => {
           // 而这里的失败分支会把刚上传完的大文件连同缩略图一起 unlink ——
           // 用户看到的只有"上传失败"五个字，200MB 白传了。文件名是用户随便起的，拦不住，只能截。
           insertStarted = true;
-          db.query("INSERT INTO materials (id,name,filename,url,type,folder,thumbnail,resolution,md5) VALUES (?,?,?,?,?,?,?,?,?)",
+          db.query("INSERT INTO materials (id,name,filename,url,type,folder,thumbnail,resolution,md5,duration_ms) VALUES (?,?,?,?,?,?,?,?,?,?)",
             [id, clampStr(displayName, 255), storedName, url, type, folder, thumbnail,
-             resolution ? clampStr(resolution, 20) : null, md5 || null],
+             resolution ? clampStr(resolution, 20) : null, md5 || null, durationMs],
             (e) => {
               if (cancelled) return releaseOnce();
               if (e) {
@@ -4304,7 +4403,7 @@ app.post("/api/upload", (req, res) => {
               // 改名时把用户原本要的名字一起记账：排查"名字怎么被改了"时一眼看得懂
               logAction('upload', 'material', { id, name: displayName, folder, type, md5,
                 ...(renamed ? { original_filename: wanted } : {}) });
-              respond(200, { id, name: displayName, filename: storedName, url, type, folder, thumbnail, resolution, md5: md5 || null });
+              respond(200, { id, name: displayName, filename: storedName, url, type, folder, thumbnail, resolution, md5: md5 || null, duration_ms: durationMs });
             }
           );
         });
@@ -4325,6 +4424,8 @@ app.post("/api/upload", (req, res) => {
             resolution = probe.trim();
           } catch (e) { /* 缩略图/分辨率失败不阻断上传 */ }
           if (cancelled) return;
+          if (songFolderNum(folder)) durationMs = await probeDurationMs(req.file.path);
+          if (cancelled) return;
           md5FileStream(req.file.path).then(finish).catch(() => finish(null));
         })().catch(processingFailed).finally(() => { if (cancelled && !insertStarted) cancelComplete(); });
       } else {
@@ -4334,6 +4435,8 @@ app.post("/api/upload", (req, res) => {
               ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', req.file.path]);
             resolution = probe.trim();
           } catch (e) { /* 分辨率探测失败不阻断上传 */ }
+          if (cancelled) return;
+          if (songFolderNum(folder)) durationMs = await probeDurationMs(req.file.path);
           if (cancelled) return;
           // 图片以前直接 finish(null) —— 等于每只图片素材永远没有内容指纹。
           // 设备端 syncFolderWithIds 的判定顺序是「md5 一致 → 跳过」，md5 为空就只能退到
@@ -4501,7 +4604,7 @@ app.get("/api/folders/notes", (req, res) => {
 //   ② 改一次全店所有房间同步、新建房间也自动带上 —— 所以按 store_name 查，不逐房间复制；
 //   ③ A/B 幕共用同一个名字 —— 主键只有 (store_name, folder)，folder 存裸编号（'01'），不带幕前缀。
 // 与 folder_notes 的区别：note 是全局一条（所有门店共用），name 是每店一条。
-const FOLDER_NUM_RE = /^(0[1-9]|[12][0-9]|3[0-2])$/; // 工作台/预设页仍是 01~30；31/32 是派对曲库两夹（MV/音乐，2026-12-03 老板定）
+const FOLDER_NUM_RE = /^(0[1-9]|[12][0-9]|3[0-5])$/; // 工作台/预设页仍是 01~30；31~35 是派对曲库五夹（MTV/前场/中场/后场/定制）
 function normalizeFolderNum(v) {
   const raw = String(v === undefined || v === null ? '' : v).trim();
   const padded = /^\d{1,2}$/.test(raw) ? raw.padStart(2, '0') : raw;
@@ -4537,7 +4640,7 @@ app.put('/api/folder-names', (req, res) => {
   const st = normalizeFolderStore(body.store_name);
   if (st.error) return res.status(400).json({ error: st.error });
   const folder = normalizeFolderNum(body.folder);
-  if (!folder) return res.status(400).json({ error: 'folder 只能是 01~32' });
+  if (!folder) return res.status(400).json({ error: 'folder 只能是 01~35' });
   const nm = normalizeFolderName(body.name);
   if (nm.error) return res.status(400).json({ error: nm.error });
   const sql = nm.name
@@ -4617,6 +4720,8 @@ app.get('/api/room-materials-v2/:roomId', (req, res) => {
                   md5: row.md5 || '',
                   folder: row.folder || row.folder_id || '',   // 预设素材的文件夹列叫 folder_id，不能漏成空串
                   type: row.type || 'video',
+                  // 时长（毫秒）：只有曲库五夹入库时算过，其余素材恒 0；PAD 派对页拿它显示每支曲子的时长
+                  duration_ms: Number(row.duration_ms) || 0,
                   // 字节数：设备端下载进度条的分母权重。statSync 现算，不在表里存；
                   // url 不是站内 /uploads/ 或文件已丢 → 0，设备端会回落到"按文件数"计进度
                   size: uploadSizeBytes(row.url)
@@ -5448,6 +5553,7 @@ function initDatabase() {
         thumbnail VARCHAR(512),
         resolution VARCHAR(50),
         md5 VARCHAR(32),
+        duration_ms BIGINT DEFAULT NULL,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `),
@@ -5581,6 +5687,18 @@ function initDatabase() {
         UNIQUE KEY unique_pad_key (pad_key),
         UNIQUE KEY unique_pad_token (token_hash)
       )
+    `),
+    // 派对置顶清单：一房一份，谁被置顶、什么时候置的。PAD 每次点歌把整份队列顺序下发，
+    // 所以这里只是「顺序真值」，不参与盒子本地文件，也不发命令。
+    ddl(`
+      CREATE TABLE IF NOT EXISTS song_pins (
+        room_id VARCHAR(36) NOT NULL,
+        folder VARCHAR(10) NOT NULL,
+        filename VARCHAR(255) NOT NULL,
+        pinned_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (room_id, folder, filename),
+        INDEX idx_room_pinned (room_id, pinned_at)
+      )
     `)
   ]).then(() => Promise.all([
     ddl("ALTER TABLE room_pads ADD COLUMN app_version VARCHAR(50) DEFAULT ''", true),
@@ -5589,7 +5707,8 @@ function initDatabase() {
     ddl('ALTER TABLE room_pads ADD COLUMN ota_version_id INT DEFAULT NULL', true),
     ddl("ALTER TABLE room_pads ADD COLUMN ota_state VARCHAR(20) DEFAULT ''", true),
     ddl("ALTER TABLE room_pads ADD COLUMN ota_message VARCHAR(255) DEFAULT ''", true),
-    ddl('ALTER TABLE room_pads ADD COLUMN ota_updated_at DATETIME DEFAULT NULL', true)
+    ddl('ALTER TABLE room_pads ADD COLUMN ota_updated_at DATETIME DEFAULT NULL', true),
+    ddl('ALTER TABLE materials ADD COLUMN duration_ms BIGINT DEFAULT NULL', true)
   ])).then(() => new Promise((resolve, reject) => {
     db.query('INSERT IGNORE INTO apk_version_state (id) VALUES (1)', err => err ? reject(err) : resolve());
   })).then(() => Promise.all([
@@ -5603,6 +5722,7 @@ function initDatabase() {
     dbReady = true;
     dbInitError = null;
     repairPresetFilenames();
+    backfillSongDurations();
   }).catch(err => {
     dbReady = false;
     dbInitError = err.message;

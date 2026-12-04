@@ -1,4 +1,4 @@
-// 一次性自检：派对曲库（31/32）放行音频扩展名。
+// 一次性自检：派对曲库（31~35）放行音频扩展名。
 // 口径钉三条：① 音频只进曲库两夹，1~30 照旧拒（盒子播放链不认，传了就是死重）；
 // ② type=audio 只走轻后处理（不 faststart、不抢首帧），md5 照算 —— 设备同步按 md5 跳过；
 // ③ 清单/预览消费方本来就认 audio（_pvKind、room-materials-v2 type 透传），不再加第四处表。
@@ -31,19 +31,24 @@ eq('AUDIO_EXT 与盒子 MainActivity.AUDIO_EXTS 同源七种',
   new Function(tblSrc + fnSrc + ';return AUDIO_EXT;')(),
   ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus']);
 const songFolderNum = new Function(tblSrc + fnSrc + ';return songFolderNum;')();
-eq('31/32 收（两位编号）', [songFolderNum('31'), songFolderNum('32')], ['31', '32']);
+eq('31~35 收（两位编号）',
+  [songFolderNum('31'), songFolderNum('32'), songFolderNum('33'), songFolderNum('34'), songFolderNum('35')],
+  ['31', '32', '33', '34', '35']);
 eq('裸数字/补零/A 前缀同口径', [songFolderNum('3'), songFolderNum('031'), songFolderNum('A31')], [null, '31', '31']);
-eq('30/33/脏值一律不是曲库', [songFolderNum('30'), songFolderNum('33'), songFolderNum('default'), songFolderNum(null)], [null, null, null, null]);
+eq('30/36/脏值一律不是曲库', [songFolderNum('30'), songFolderNum('36'), songFolderNum('default'), songFolderNum(null)], [null, null, null, null]);
 
 console.log('上传闸门');
 const uploadGate = slice(serverSrc, 'let type = null;', 'const url = "/uploads/"');
 ok('音频行只在曲库夹放行（UPLOAD_AUDIO_EXT && songFolderNum 双条件）',
   /UPLOAD_AUDIO_EXT\.includes\(ext\) && songFolderNum\(folder\)/.test(uploadGate));
-ok('拒音频时话术指路曲库夹，不再是笼统 unsupported', /音频素材只允许传到派对曲库夹/.test(uploadGate));
+ok('拒音频时话术指路曲库夹，不再是笼统 unsupported', /音频素材只允许传到派对曲库夹（31~35）/.test(uploadGate));
 ok('非曲库夹的音频走到 !type 拒绝分支（先 unlink 再 400）', /safeUnlink\(req\.file\.path\)/.test(uploadGate));
 const post = slice(serverSrc, 'if (type === "video") {', '/**\n * 【S-02c】');
 ok('audio 不进视频后处理（不 faststart、不抢首帧）', /if \(type === "video"\)/.test(post));
 ok('非视频路径仍算 md5（设备同步按 md5 跳重传）', /md5FileStream\(req\.file\.path\)/.test(post));
+ok('曲库素材入库时算时长（ffprobe → duration_ms）', /songFolderNum\(folder\)\) durationMs = await probeDurationMs/.test(post));
+ok('时长列进 INSERT 与回包', /duration_ms\) VALUES/.test(serverSrc) && /duration_ms: durationMs/.test(serverSrc));
+ok('清单把 duration_ms 带给设备/PAD', /duration_ms: Number\(row\.duration_ms\) \|\| 0/.test(serverSrc));
 
 console.log('消费侧不另立表');
 ok('room-materials-v2 整行透传，audio 天然进清单', /type: row\.type \|\| 'video'/.test(serverSrc));

@@ -93,6 +93,7 @@ async function waitFor(predicate) {
       safeUnlink: p => { try { fs.unlinkSync(p); } catch (e) {} }, clampStr: (v, n) => String(v).slice(0, n),
       uuidv4: () => 'id1', uniqueMaterialFilename: (folder, name, cb) => cb(null, name, false),
       logAction() {}, remuxFaststart: () => remux.promise, md5FileStream: () => hash.promise,
+      songFolderNum: () => null, probeDurationMs: () => Promise.resolve(null),
       execFileAsync: () => Promise.reject(new Error('no ffmpeg')), __dirname: root
     };
     new Function(...Object.keys(deps), slice('app.post("/api/upload"', '/**\n * 【S-02c】') + '\nreturn null;')(...Object.values(deps));
@@ -120,7 +121,7 @@ async function waitFor(predicate) {
     handler({ query: { folder: '01' } }, okRes);
     await waitFor(() => !!state.insertCb);
     state.insertCb(null); await waitFor(() => okRes.responded);
-    eq('正常上传响应字段不变', Object.keys(okRes.body), ['id', 'name', 'filename', 'url', 'type', 'folder', 'thumbnail', 'resolution', 'md5']);
+    eq('正常上传响应字段不变', Object.keys(okRes.body), ['id', 'name', 'filename', 'url', 'type', 'folder', 'thumbnail', 'resolution', 'md5', 'duration_ms']);
     eq('正常上传落库并恰好释放一次', [!!insertArgs, releases], [true, 2]);
 
     const file3 = path.join(root, 'bad.mp4'); fs.writeFileSync(file3, 'video');

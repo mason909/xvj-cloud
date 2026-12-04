@@ -50,9 +50,9 @@ function fakeDb(handlers) {
   console.log('入参归一');
   const norm = slice(serverSrc, 'const FOLDER_NUM_RE', "app.get('/api/folder-names'");
   const api = new Function(norm + '\nreturn {normalizeFolderNum, normalizeFolderName, normalizeFolderStore};')();
-  eq('01~32 原样收下', ['01', '09', '10', '30', '31', '32'].map(api.normalizeFolderNum), ['01', '09', '10', '30', '31', '32']);
-  eq('裸数字补零（PAD 传 30 也是同一格）', ['1', '9', '30', '31', '32'].map(api.normalizeFolderNum), ['01', '09', '30', '31', '32']);
-  eq('00/33/99/字母/空一律拒', ['00', '33', '99', 'A1', ''].map(api.normalizeFolderNum), [null, null, null, null, null]);
+  eq('01~35 原样收下', ['01', '09', '10', '30', '31', '35'].map(api.normalizeFolderNum), ['01', '09', '10', '30', '31', '35']);
+  eq('裸数字补零（PAD 传 30 也是同一格）', ['1', '9', '30', '31', '35'].map(api.normalizeFolderNum), ['01', '09', '30', '31', '35']);
+  eq('00/36/99/字母/空一律拒', ['00', '36', '99', 'A1', ''].map(api.normalizeFolderNum), [null, null, null, null, null]);
   eq('名字去首尾空白', api.normalizeFolderName('  K歌  '), { name: 'K歌' });
   eq('空名字 = 清除（回到裸编号）', api.normalizeFolderName('   '), { name: '' });
   eq('换行/控制符折成空格', api.normalizeFolderName('a\nb\tc'), { name: 'a b c' });
@@ -103,18 +103,18 @@ function fakeDb(handlers) {
   {
     const db = fakeDb({});
     const res = fakeRes();
-    loadAdmin(db).put({ body: { store_name: '鲸落', folder: '33', name: '越界' } }, res);
-    eq('编号越界回 400 且不落库', [res.statusCode, res.body.error, db.calls.length], [400, 'folder 只能是 01~32', 0]);
+    loadAdmin(db).put({ body: { store_name: '鲸落', folder: '36', name: '越界' } }, res);
+    eq('编号越界回 400 且不落库', [res.statusCode, res.body.error, db.calls.length], [400, 'folder 只能是 01~35', 0]);
   }
   {
     const db = fakeDb({});
     const res = fakeRes();
     loadAdmin(db).put({ body: { store_name: '鲸落', folder: '31', name: 'MV' } }, res);
-    eq('派对曲库 31=MV 可存名（放行进 01~32）', [res.statusCode, db.calls.length], [200, 1]);
+    eq('派对曲库 31=MTV 可存名（放行进 01~35）', [res.statusCode, db.calls.length], [200, 1]);
   }
 
   console.log('PAD 读取路由');
-  const padBlock = slice(serverSrc, "app.get('/api/pad/folders'", '// 写操作统一要求凭据');
+  const padBlock = slice(serverSrc, "app.get('/api/pad/folders'", "app.get('/api/pad/song'");
   // 每个用例一份独立 db：handler 闭包绑的 db 必须跟着用例走，否则后一个用例会读到前一个的假数据
   function loadPadRoute(db) {
     let h;
@@ -157,7 +157,7 @@ function fakeDb(handlers) {
   }
 
   console.log('前端：标签条与改名');
-  const uiBlock = slice(uiSrc, '/**\n * 工作台 01~32 标签条', 'function rmDevice()');
+  const uiBlock = slice(uiSrc, '/**\n * 工作台 01~35 标签条', 'function rmDevice()');
   function uiEnv(opts) {
     opts = opts || {};
     const state = { f: '01', rf: 'room_1', _folderNamesStore: '', folderNames: {}, _wbSceneFM: opts.sceneFM || {}, rooms: opts.rooms || [{ id: 'room_1', store_name: '鲸落' }] };
@@ -191,8 +191,11 @@ function fakeDb(handlers) {
     const html = e._wbFolderTabsInner();
     eq('01 渲染成 编号 + 名字 + 映射数', /<span class="tab-n">01<\/span><span class="tab-f"[^>]*>K歌<\/span><span class="tab-d">2<\/span>/.test(html), true);
     eq('没名字的格子在名字行留空位（+ 只留给映射数，别出现两个 +）', /<span class="tab-n">03<\/span><span class="tab-f"[^>]*>[\s\u00a0]*<\/span>/.test(html) && html.indexOf('<span class="tab-f"[^>]*>+</span>') < 0, true);
-    eq('32 个标签一个不少（01~30 通用 + 31 MV + 32 音乐，副屏窗按格子名跳过会连坐漏建）', (html.match(/class="tab /g) || []).length, 32);
-    eq('派对曲库 31/32 无店级名时兜底显示 MV/音乐', /<span class="tab-n">31<\/span><span class="tab-f"[^>]*>MV<\/span>/.test(html) && /<span class="tab-n">32<\/span><span class="tab-f"[^>]*>音乐<\/span>/.test(html), true);
+    eq('35 个标签一个不少（01~30 通用 + 31~35 曲库五夹，副屏窗按格子名跳过会连坐漏建）', (html.match(/class="tab /g) || []).length, 35);
+    eq('派对曲库 31~35 无店级名时兜底显示五大板块名',
+      [['31', 'MTV'], ['32', '前场'], ['33', '中场'], ['34', '后场'], ['35', '定制']].every(function (pair) {
+        return new RegExp('<span class="tab-n">' + pair[0] + '<\\/span><span class="tab-f"[^>]*>' + pair[1] + '<\\/span>').test(html);
+      }), true);
     eq('名字仍然过 esc（备注当年就是漏了 esc 留了个存储型 XSS）', /esc\(nm \|\| '/.test(uiBlock), true);
     eq('整块标签带 data-folder（双击委托靠它拿编号）', /class="tab '[^>]*data-folder="' \+ f \+ '"/.test(uiBlock), true);
     eq('标签内不再单独绑双击（整块统一入口）', /<span class="tab[^>]*ondblclick|class="tab '[^>]*ondblclick/.test(uiBlock), false);
