@@ -1899,7 +1899,10 @@ const PAD_MATERIAL_TARGETS = ['all', 'main', 'second'];
 // 这五夹是 PAD 专用有声夹，与墙板/DMX 的 1~30 格子、素材竖轨的 01~10 都不交叠，只经这里的显式编号到达。
 const PAD_SONG_FOLDERS = [31, 32, 33, 34, 35];
 const PAD_SONG_OPS = ['pause', 'resume', 'next', 'prev', 'stop', 'volume', 'seek', 'loop'];
-const PAD_CMD_ACK_MS = 2000;
+// 2026-12-07 放宽：盒子板子不保时，联网对表误差可达 1~2s；1.5s 窗口会把正常命令全判过期，
+// PAD 端还会因此误报「设备离线」。有效期 3s、回执等待 3.2s（必须 ≥ ttl，避免还没到期就被判超时）。
+const PAD_CMD_TTL_MS = 3000;
+const PAD_CMD_ACK_MS = 3200;
 const padCmdPending = new Map();   // cmd_id -> { res, timer, pad_id, device_id }
 const padCmdRate = new Map();      // pad_id -> { n, at }，1s 窗口
 
@@ -2010,7 +2013,7 @@ app.post('/api/pad/command', (req, res) => {
         if (!dev) return res.status(503).json({ error: '房间还没有执行盒', code: 'OFFLINE' });
         if (dev.status !== 'online') return res.status(503).json({ error: '执行盒不在线', code: 'OFFLINE' });
         var cmdId = 'pc_' + now.toString(36) + '_' + crypto.randomBytes(3).toString('hex');
-        var cmd = { cmd_id: cmdId, room_id: pad.room_id, src: 'tablet', action: action, ts: now, ttl_ms: 1500 };
+        var cmd = { cmd_id: cmdId, room_id: pad.room_id, src: 'tablet', action: action, ts: now, ttl_ms: PAD_CMD_TTL_MS };
         if (action === 'apply_material') {
           cmd.scene = scene; cmd.folder = folder; cmd.material = material; cmd.window = target;
         } else if (action === 'gift_play') {
