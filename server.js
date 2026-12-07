@@ -2096,16 +2096,20 @@ app.get('/api/pad/song', (req, res) => {
         if (errP) return res.status(500).json({ error: errP.message });
         padRoomDevice(pad.room_id, function (errD, dev) {
           if (errD) return res.status(500).json({ error: errD.message });
-          if (!dev) return res.json({ online: false, song: null, pins: pins });
+          if (!dev) return res.json({ online: false, song: null, pins: pins, material_on_demand: false });
           db.query('SELECT status_data FROM devices WHERE id = ?', [dev.id], function (errS, srows) {
             if (errS) return res.status(500).json({ error: errS.message });
             var song = null;
+            var materialOnDemand = false;
             try {
               var raw = srows && srows[0] && srows[0].status_data;
               var st = raw ? JSON.parse(raw) : null;
               if (st && st.song && typeof st.song === 'object') song = st.song;
+              // 点播素材在场（任一素材窗 on_demand）→ PAD 的「结束派对」键也要可收（2026-12-07 老板口径）
+              materialOnDemand = !!(st && Array.isArray(st.windows) &&
+                st.windows.some(function (w) { return w && w.on_demand; }));
             } catch (e) { /* 心跳原文解析失败按没报处理 */ }
-            res.json({ online: dev.status === 'online', song: song, pins: pins });
+            res.json({ online: dev.status === 'online', song: song, pins: pins, material_on_demand: materialOnDemand });
           });
         });
       });

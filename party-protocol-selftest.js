@@ -102,6 +102,9 @@ eq('缺 token 回 401', /PAD_UNAUTHORIZED/.test(songRoute), true);
 eq('读 status_data 的 song 字段', /status_data/.test(songRoute) && /\.song/.test(songRoute), true);
 eq('解析失败退回 null 不炸', /catch \(e\)/.test(songRoute), true);
 eq('回包带置顶清单 pins', /pins: pins/.test(songRoute) && /FROM song_pins/.test(songRoute), true);
+eq('回包带素材点播在场标记（结束派对红键据此可收素材）',
+  /material_on_demand: materialOnDemand/.test(songRoute) && /windows\.some\(function \(w\) \{ return w && w\.on_demand; \}\)/.test(songRoute), true);
+eq('设备不在线时素材点播标记也明确回 false', /song: null, pins: pins, material_on_demand: false/.test(songRoute), true);
 
 console.log('置顶端点');
 const pinRoute = slice("app.post('/api/pad/song/pin'", '// 写操作统一要求凭据');
