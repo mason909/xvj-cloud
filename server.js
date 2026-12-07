@@ -1728,7 +1728,15 @@ function padOtaView(row) {
 }
 function padDeviceBrief(row) {
   if (!row) return null;
-  return { id: row.id, name: row.name || '', status: row.status || 'offline', online: row.status === 'online' };
+  var brief = { id: row.id, name: row.name || '', status: row.status || 'offline', online: row.status === 'online' };
+  // 素材窗真值（2026-12-07 老板口径）：心跳原文带 windows 就原样给 PAD 校准 LIVE；离线不带旧账
+  if (brief.online && row.status_data) {
+    try {
+      var st = JSON.parse(row.status_data);
+      if (st && Array.isArray(st.windows)) brief.windows = st.windows.slice(0, 32);
+    } catch (e) { /* 心跳原文解析失败按没报处理 */ }
+  }
+  return brief;
 }
 function padFindPairRoom(codeHash, now) {
   var hit = null;
@@ -1752,7 +1760,7 @@ function padBindLocked(src, now) {
 }
 /** 房间当前的主执行器（优先在线）：PAD 报到目标就是它，换机后心跳会重新解析 */
 function padRoomDevice(roomId, cb) {
-  db.query("SELECT id, name, status FROM devices WHERE room_id = ? AND authorized = 1 ORDER BY (status = 'online') DESC, online_time DESC LIMIT 1",
+  db.query("SELECT id, name, status, status_data FROM devices WHERE room_id = ? AND authorized = 1 ORDER BY (status = 'online') DESC, online_time DESC LIMIT 1",
     [roomId], function (err, rows) {
       if (err) return cb(err);
       cb(null, (rows && rows[0]) || null);
