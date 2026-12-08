@@ -5521,7 +5521,9 @@ setInterval(() => {
 }, 10000); // 每 10 秒检查一次
 
 let dbReady = false, dbInitError = null;
-app.listen(PORT, () => {
+// 只听回环：对外一律经 nginx（conf.d/xvj.conf 把 /api/ 转到 127.0.0.1:3000，并把 X-Forwarded-For 覆盖成真实来源）。
+// 绑 0.0.0.0 时谁都能直连 3000 绕过反代，届时 XFF 由请求方自填 ⇒ 登录失败的 9 次锁定换个假 IP 就作废（2026-12-08 实测：直连连错 9 次全 401、无 429）。
+app.listen(PORT, '127.0.0.1', () => {
   console.log(`🚀 XVJ 云后台服务启动: http://localhost:${PORT}`);
   // 这两项缺失时服务照常起（读接口与设备 MQTT 不受影响），但写接口会全线 401、管理台登录回 503：
   // 属于"配漏了 env"，必须显眼地喊出来，不能静默降级成"任何人都改不动数据"却看不出原因
