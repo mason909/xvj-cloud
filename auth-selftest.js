@@ -1,4 +1,4 @@
-// 【S-14】写接口鉴权链路的实地探针：会话 cookie / x-api-key / 401 语义 / 登录节流。
+// 【S-14】鉴权链路的实地探针：读接口闸门分级 / 会话 cookie / x-api-key / 401 语义 / 登录节流。
 // Run from /var/www/xvj:  node auth-selftest.js
 // 只建一个 ZZAUTH 前缀的临时客户并在结束时删掉；绝不用真实房间做写测试。
 const http = require('http');
@@ -22,7 +22,7 @@ function req(method, path, body, opts) {
       res.on('data', d => buf += d);
       res.on('end', () => {
         let j = null; try { j = JSON.parse(buf); } catch (e) { }
-        resolve({ code: res.statusCode, j, buf, setCookie: res.headers['set-cookie'] || [] });
+        resolve({ code: res.statusCode, j, buf, setCookie: res.headers['set-cookie'] || [], headers: res.headers });
       });
     });
     r.on('error', reject);
@@ -44,8 +44,23 @@ const loginCodeOf = (r) => (r.j && r.j.code) || '';
   if (!PW) { console.log('跳过：服务端未配置 ADMIN_PASSWORD（/etc/xvj/web.env）'); process.exit(0); }
   if (!KEY) { console.log('跳过：服务端未配置 API_KEY'); process.exit(0); }
 
-  console.log('== 1) 读接口不要求凭据');
-  check('GET /api/rooms 无凭据 -> 200', code(await req('GET', '/api/rooms')) === 200, '');
+  console.log('== 1) 闸门分级（【S-14b】）：设备/PAD 要匿名拿的 GET 口放行，其余 /api 一律要凭据');
+  const openGet = async (p) => code(await req('GET', p));
+  check('GET /api/config 无凭据 -> 200（设备开机引导）', await openGet('/api/config') === 200, '');
+  check('GET /api/version/latest 无凭据 -> 200（盒子 OTA 自查）', await openGet('/api/version/latest') === 200, '');
+  let rid = '';
+  try { rid = ((await req('GET', '/api/rooms', null, { key: KEY })).j || [])[0].id; } catch (e) { }
+  check('GET /api/room-materials-v2/<rid> 无凭据 -> 200（盒子/PAD 素材清单）',
+    !!rid && await openGet('/api/room-materials-v2/' + rid) === 200, 'rid=' + rid);
+  check('GET /api/rooms 无凭据 -> 401（整套房间配置不再对匿名开放）', await openGet('/api/rooms') === 401, '');
+  check('GET /api/materials 无凭据 -> 401', await openGet('/api/materials') === 401, '');
+  check('GET /api/stores 无凭据 -> 401', await openGet('/api/stores') === 401, '');
+  check('GET /api/versions 无凭据 -> 401', await openGet('/api/versions') === 401, '');
+  check('GET /api/rooms 带 key -> 200', code(await req('GET', '/api/rooms', null, { key: KEY })) === 200, '');
+  // cors() 撤掉的判据：响应里不再出现 Access-Control-Allow-Origin
+  const corsProbe = await req('GET', '/api/rooms');
+  check('响应不再带 Access-Control-Allow-Origin', !corsProbe.headers['access-control-allow-origin'],
+    String(corsProbe.headers['access-control-allow-origin']));
 
   console.log('== 2) 未登录的写请求：401 + LOGIN_REQUIRED（前端据此弹口令框）');
   let r = await safeWrite({});

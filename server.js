@@ -210,7 +210,6 @@
 const express = require('express');
 const mysql = require('mysql2');
 const mqtt = require('mqtt');
-const cors = require('cors');
 const { v4: uuidv4 } = require('uuid');
 
 // 故障记录文件路径
@@ -1562,7 +1561,8 @@ function requireAuth(req, res, next) {
 }
 
 // Middleware
-app.use(cors());
+// 不再挂 cors()：管理台由 nginx 同源直出，设备端与 PAD 是原生 HTTP 客户端（浏览器同源策略管不到它们）。
+// 留着它等于允许任意网站在用户浏览器里跨域读走全部业务数据（房间布局、墙板学习码、素材清单）。
 app.use(express.json());
 
 // 【S-14】会话路由必须在写接口闸门之前注册：登录本身不是"已鉴权的写操作"，
@@ -2151,12 +2151,28 @@ app.post('/api/pad/song/pin', (req, res) => {
     });
 });
 
-// 写操作统一要求凭据（会话 cookie 或 x-api-key）；GET/OPTIONS/HEAD 全开放。
-// 设备侧确实只做 GET（/api/config、/api/room-materials-v2），其余通信全走 MQTT；
-// 但 POST /api/device/version 与 POST /api/log 也是写接口，同样要带 key —— 现有 APK 不调它们
-// （版本上报走 status 心跳字段，日志走 xvj/device/{id}/log），这两个 HTTP 口是给脚本/旧版留的。
+// /api 一律要求凭据（会话 cookie 或 x-api-key），只有设备/PAD 必须匿名拿到的几个 GET 口除外。
+// 原来 GET 是全开放的（为了设备侧只做 GET），代价是任何人都能拉走 /api/rooms（含整套房间配置：
+// 门店名、墙板学习码、窗口布局、LOGO 布局）、/api/materials、/api/stores —— 见【S-14b】。
+// 设备实际用到的 HTTP 读口只有两条：盒子拉素材清单与查 OTA（MainActivity 里的
+// /api/room-materials-v2/{roomId}、/api/version/latest），PAD 的 /api/pad/* 走各自 token、
+// 注册在本闸门之前不受影响。/api/config* 只回 serverUrl 与 broker 地址，留着给旧版开机引导。
+// 闸门只影响本行之后注册的路由：登录口 /api/session 与设备截图回传口都在前面，照旧可达。
+const OPEN_DEVICE_GET = [
+  /^\/api\/config$/,
+  /^\/api\/config\/[^/?]+$/,
+  /^\/api\/room-materials-v2\/[^/?]+$/,
+  /^\/api\/version\/latest$/
+];
 app.use('/api', (req, res, next) => {
-  if (req.method === 'GET' || req.method === 'OPTIONS' || req.method === 'HEAD') return next();
+  if (req.method === 'OPTIONS') return next();
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    // 挂在 '/api' 下时 req.path 已被剥掉前缀，拼回 baseUrl 才是可对账的完整路径
+    const full = (req.baseUrl || '') + (req.path || '');
+    for (let i = 0; i < OPEN_DEVICE_GET.length; i++) {
+      if (OPEN_DEVICE_GET[i].test(full)) return next();
+    }
+  }
   requireAuth(req, res, next);
 });
 
